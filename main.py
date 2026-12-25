@@ -1,107 +1,108 @@
-#!/usr/bin/env python
-# encoding: utf-8
-import socket
-import sys
-import re
-import subprocess
-import datetime
-from random import randint
-from urllib import request, parse, error
-import struct
-import traceback
-import _thread
-import threading
-from socketserver import ThreadingMixIn
-import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from __future__ import annotations
+
+import ipaddress
 import json
+import math
+import os
+import re
+import select
+import signal
+import socket
+import subprocess
+import threading
+import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass
+from email.utils import formatdate
+from html import escape as htmlEncode
+from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib import error, parse, request
+from uuid import uuid4
 
-player = ["ffplay", "-fs"]  # or ["mpv", "--fullscreen"]
-
-uuid = "27d6877e-{}-ea12-abdf-cf8d50e36d54".format(randint(1000, 9999))
-
+# 局域网设备请求绕过系统代理。
+_opener = request.build_opener(request.ProxyHandler({}))
+MAX_XML_SIZE = 2 * 1024 * 1024
+SSDP_ADDR = ('239.255.255.250', 1900)
+RENDERER = 'urn:schemas-upnp-org:device:MediaRenderer:1'
+SERVICE = 'urn:schemas-upnp-org:service:'
+SERVICES = ('AVTransport', 'RenderingControl', 'ConnectionManager')
+UDN = 'uuid:' + str(uuid4())
+TARGETS = ('upnp:rootdevice', UDN, RENDERER) + tuple(SERVICE + s + ':1' for s in SERVICES)
+player = ["ffplay", "-fs", "-autoexit"]  # or ["mpv", "--fullscreen"]
 rendering_control = {'SetMute', 'GetMute', 'SetVolume', 'GetVolume'}
 
 
 def getLocalIp():
+    # 使用组播路由对应的网卡，查询路由不发送数据包。
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("119.29.29.29", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        # 无外网或UDP被拦截时兜底,本工具本身是局域网工具,不应直接崩溃退出
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(SSDP_ADDR)
+            return sock.getsockname()[0]
+    except OSError:
         try:
             return socket.gethostbyname(socket.gethostname())
-        except Exception:
+        except OSError:
             return "127.0.0.1"
 
 
-def htmlEncode(text):
-    d = {"&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': '&quot;'}
-    for k, v in d.items():
-        text = text.replace(k, v)
-    return text
+def httpUrl(url):
+    parts = parse.urlsplit(url)
+    if (
+        parts.scheme not in ('http', 'https')
+        or not parts.hostname
+        or parts.port == 0
+        or re.search(r'[\s\\\x00-\x1f\x7f]', url)
+    ):
+        raise ValueError('需要有效的 HTTP 或 HTTPS 地址')
+    return url
 
 
-# 仅缓存成功结果,失败(如设备瞬时繁忙)不缓存,否则设备会一直拉不到
-_reqCache = {}
-_reqCacheMax = 64
-
-
-def ReqGet(url):
-    if url in _reqCache:
-        return _reqCache[url]
+def checkFault(data):
     try:
-        try:
-            res = request.urlopen(url, timeout=5)
-            data = res.read()
-        except error.HTTPError as e:
-            print("request " + url + " error ", e)
-            print(e.geturl(), e.read())
-            return None
-        except Exception as e:
-            return None
-        _reqCache[url] = data
-        if len(_reqCache) > _reqCacheMax:
-            _reqCache.pop(next(iter(_reqCache)))
-        return data
-    except Exception as e:
-        return None
+        fault = ET.fromstring(data).find('.//{*}Fault')
+    except (ET.ParseError, LookupError, ValueError):
+        # 部分设备操作成功时返回空内容或纯文本。
+        return
+    if fault is not None:
+        raise ValueError(
+            fault.findtext('.//{*}errorDescription')
+            or fault.findtext('{*}faultstring')
+            or '设备拒绝操作'
+        )
 
 
-class Req:
-    def __init__(self, headers):
-        self.headers = headers
+def _httpOpen(req, timeout=10):
+    try:
+        with _opener.open(req, timeout=timeout) as res:
+            data = res.read(MAX_XML_SIZE + 1)
+            if len(data) > MAX_XML_SIZE:
+                raise ValueError('设备响应过大')
+            return data
+    except error.HTTPError as exc:
+        with exc:
+            if exc.code == 500:
+                checkFault(exc.read(MAX_XML_SIZE))
+        raise
 
-    def post(self, url, values):
-        try:
-            data = parse.urlencode(values).encode('utf-8')
-            req = request.Request(url, data, self.headers, method='POST')
-            res = request.urlopen(req, timeout=10)
-            return res.read()
-        except error.HTTPError as e:
-            print(e.geturl(), e.read())
-            raise e
 
-    def request(self, controlURL, actionName, data):
-        try:
-            soapAction = (
-                'RenderingControl' if actionName in rendering_control else 'AVTransport'
-            )
-            serviceId = 'urn:schemas-upnp-org:service:{}:1'.format(soapAction)
-            data = data.encode('utf-8')
-            self.headers['SOAPAction'] = '"' + serviceId + '#' + actionName + '"'
-            self.headers['User-Agent'] = 'UPnP/1.0'
-            self.headers['Connection'] = 'close'
-            req = request.Request(controlURL, data, self.headers, method='POST')
-            res = request.urlopen(req, timeout=10)
-            return res.read()
-        except error.HTTPError as e:
-            print(e.geturl(), e.read())
-            raise e
+def soapEnvelope(serviceType, action, inner):
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        f'<s:Body><u:{action} xmlns:u="{serviceType}">{inner}</u:{action}></s:Body></s:Envelope>'
+    )
+
+
+def xmlFields(values):
+    return ''.join(f'<{key}>{htmlEncode(str(value))}</{key}>' for key, value in values.items())
+
+
+def usn(target):
+    return UDN if target == UDN else UDN + '::' + target
 
 
 class XmlReplay:
@@ -110,43 +111,40 @@ class XmlReplay:
         self.port = port
         self.name = name
 
-    def alive(self):
-        GMT_FORMAT = '%a, %d %b %Y %H:%M:%S GMT'
-        date = datetime.datetime.now(datetime.timezone.utc).strftime(GMT_FORMAT)
-        st = 'urn:schemas-upnp-org:device:MediaRenderer:1'
+    def alive(self, target=RENDERER):
         return '\r\n'.join(
             [
                 'HTTP/1.1 200 OK',
                 'CACHE-CONTROL: max-age=60',
                 'EXT:',
-                'DATE: {}'.format(date),
-                'LOCATION: http://{}:{}/dlna/info.xml'.format(self.ip, self.port),
-                'SERVER: simple python dlna server',
-                'ST: {}'.format(st),
-                'USN: uuid:{}'.format(uuid),
+                'DATE: ' + formatdate(usegmt=True),
+                f'LOCATION: http://{self.ip}:{self.port}/dlna/info.xml',
+                'SERVER: Python/3 UPnP/1.0 DLNA/1.0',
+                'ST: ' + target,
+                'USN: ' + usn(target),
                 '',
                 '',
             ]
         )
 
     def desc(self):
-        return '''<root
+        return f'''<root
     xmlns="urn:schemas-upnp-org:device-1-0">
     <specVersion>
         <major>1</major>
         <minor>0</minor>
     </specVersion>
+    <URLBase>http://{self.ip}:{self.port}/</URLBase>
     <device>
         <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
-        <presentationURL>/</presentationURL>
-        <friendlyName>{}</friendlyName>
+        <friendlyName>{htmlEncode(self.name)}</friendlyName>
         <manufacturer>python dlna server</manufacturer>
         <manufacturerURL>https://github.com/suconghou/dlna-python</manufacturerURL>
         <modelDescription>python dlna</modelDescription>
         <modelName>python dlna</modelName>
         <modelURL>https://github.com/suconghou/dlna-python</modelURL>
+        <UDN>{UDN}</UDN>
         <UPC>000000000000</UPC>
-        <UDN>uuid:{}</UDN>
         <serviceList>
             <service>
                 <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
@@ -162,106 +160,20 @@ class XmlReplay:
                 <controlURL>/dlna/_urn:schemas-upnp-org:service:RenderingControl_control</controlURL>
                 <eventSubURL>/dlna/_urn:schemas-upnp-org:service:RenderingControl_event</eventSubURL>
             </service>
+            <service>
+                <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+                <serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>
+                <SCPDURL>/dlna/ConnectionManager_scpd.xml</SCPDURL>
+                <controlURL>/dlna/_urn:schemas-upnp-org:service:ConnectionManager_control</controlURL>
+                <eventSubURL>/dlna/_urn:schemas-upnp-org:service:ConnectionManager_event</eventSubURL>
+            </service>
         </serviceList>
+        <presentationURL>/</presentationURL>
     </device>
-    <URLBase>http://{}:{}</URLBase>
-</root>'''.format(
-            self.name, uuid, self.ip, self.port
-        )
+</root>'''
 
-    def trans(self):
-        return '''<?xml version="1.0" encoding="UTF-8"?>
-        <s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-          <s:Body>
-            <u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-              <CurrentTransportState>{}</CurrentTransportState>
-              <CurrentTransportStatus>OK</CurrentTransportStatus>
-              <CurrentSpeed>1</CurrentSpeed>
-            </u:GetTransportInfoResponse>
-          </s:Body>
-        </s:Envelope>'''.format(
-            'PLAYING'
-            if PlayStatus.stoped == False
-            else 'STOPED'
-            if PlayStatus.url
-            else 'NO_MEDIA_PRESENT'
-        )
-
-    def stop(self):
-        return '''<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:StopResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/>
-	</s:Body>
-</s:Envelope>'''
-
-    def pause(self):
-        return '''<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:PauseResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/>
-	</s:Body>
-</s:Envelope>'''
-
-    def mediainfo(self):
-        return '''<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope
- xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
-s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-<s:Body><u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
- <NrTracks>0</NrTracks>
- <MediaDuration>02:00:00</MediaDuration>
- <CurrentURI>{}</CurrentURI>
- <CurrentURIMetaData>{}</CurrentURIMetaData>
- <NextURI></NextURI>
- <NextURIMetaData></NextURIMetaData>
- <PlayMedium>NETWORK</PlayMedium>
- <RecordMedium>NOT_IMPLEMENTED</RecordMedium>
- <WriteStatus>NOT_IMPLEMENTED</WriteStatus>
-</u:GetMediaInfoResponse>
-</s:Body>
-</s:Envelope>'''.format(
-            htmlEncode(PlayStatus.url), htmlEncode(PlayStatus.meta)
-        )
-
-    def postioninfo(self):
-        x = randint(1, 9)
-        return '''<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<Track>0</Track>
-			<TrackDuration>02:00:00</TrackDuration>
-			<TrackMetaData></TrackMetaData>
-			<TrackURI>{}</TrackURI>
-			<RelTime>00:00:0{}</RelTime>
-			<AbsTime>00:00:0{}</AbsTime>
-			<RelCount>2147483647</RelCount>
-			<AbsCount>2147483647</AbsCount>
-		</u:GetPositionInfoResponse>
-	</s:Body>
-</s:Envelope>'''.format(
-            htmlEncode(PlayStatus.url), x, x
-        )
-
-    def setUriResp(self):
-        return '''<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:SetAVTransportURIResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/>
-	</s:Body>
-</s:Envelope>'''
-
-    def playresp(self):
-        return '''<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:PlayResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/>
-	</s:Body>
-</s:Envelope>'''
-
-    def seekresp(self):
-        return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:SeekResponse xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"></u:SeekResponse></s:Body></s:Envelope>"
+    def actionResp(self, action, service='AVTransport', inner=''):
+        return soapEnvelope(SERVICE + service + ':1', action + 'Response', inner)
 
     def AVTransport_scpd(self):
         text = '''<?xml version="1.0" encoding="utf-8"?>
@@ -308,7 +220,6 @@ s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
           <name>NrTracks</name>
           <direction>out</direction>
           <relatedStateVariable>NumberOfTracks</relatedStateVariable>
-          <defaultValue>0</defaultValue>
         </argument>
         <argument>
           <name>MediaDuration</name>
@@ -424,6 +335,21 @@ s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
           <name>Target</name>
           <direction>in</direction>
           <relatedStateVariable>A_ARG_TYPE_SeekTarget</relatedStateVariable>
+        </argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetCurrentTransportActions</name>
+      <argumentList>
+        <argument>
+          <name>InstanceID</name>
+          <direction>in</direction>
+          <relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>Actions</name>
+          <direction>out</direction>
+          <relatedStateVariable>CurrentTransportActions</relatedStateVariable>
         </argument>
       </argumentList>
     </action>
@@ -619,12 +545,8 @@ s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
       <name>A_ARG_TYPE_SeekMode</name>
       <dataType>string</dataType>
       <allowedValueList>
-        <allowedValue>TRACK_NR</allowedValue>
         <allowedValue>REL_TIME</allowedValue>
         <allowedValue>ABS_TIME</allowedValue>
-        <allowedValue>ABS_COUNT</allowedValue>
-        <allowedValue>REL_COUNT</allowedValue>
-        <allowedValue>FRAME</allowedValue>
       </allowedValueList>
       <defaultValue>REL_TIME</defaultValue>
     </stateVariable>
@@ -635,7 +557,6 @@ s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   </serviceStateTable>
 </scpd>'''
         return text
-
 
     def RenderingControl_scpd(self):
         text = '''<scpd xmlns="urn:schemas-upnp-org:service-1-0">
@@ -968,235 +889,142 @@ s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
 </scpd>
 '''
         return text
-    
 
-class XmlText:
-    def setPlayURLXml(self, url):
-        # 斗鱼tv的dlna server,只能指定直播间ID,必须是如下格式
-        title = url
-        douyu = re.match(r"^https?://(\d+)\?douyu$", url)
-        if douyu:
-            roomId = douyu.group(1)
-            title = "roomId = {}, line = 0".format(roomId)
-        meta = '''<DIDL-Lite
-    xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
-    xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"
-    xmlns:dc="http://purl.org/dc/elements/1.1/"
-    xmlns:sec="http://www.sec.co.kr/">
-    <item id="false" parentID="1" restricted="0">
-        <dc:title>{}</dc:title>
-        <dc:creator>unkown</dc:creator>
-        <upnp:class>object.item.videoItem</upnp:class>
-        <res resolution="4"></res>
-    </item>
-</DIDL-Lite>
-'''.format(
-            htmlEncode(title)
-        )
-        return '''<?xml version="1.0" encoding="utf-8"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-   <s:Body>
-      <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-         <InstanceID>0</InstanceID>
-         <CurrentURI>{}</CurrentURI>
-         <CurrentURIMetaData>{}</CurrentURIMetaData>
-      </u:SetAVTransportURI>
-   </s:Body>
-</s:Envelope>'''.format(
-            htmlEncode(url), htmlEncode(meta)
-        )
-
-    def playActionXml(self):
-        return '''<?xml version="1.0" encoding="utf-8" standalone="yes"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-    <s:Body>
-        <u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-            <InstanceID>0</InstanceID>
-            <Speed>1</Speed>
-        </u:Play>
-    </s:Body>
-</s:Envelope>
-        '''
-
-    def pauseActionXml(self):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-	<s:Body>
-		<u:Pause xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<InstanceID>0</InstanceID>
-		</u:Pause>
-	</s:Body>
-</s:Envelope>
-    '''
-
-    def stopActionXml(self):
-        return '''<?xml version="1.0" encoding="utf-8" standalone="yes"?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-    <s:Body>
-        <u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-            <InstanceID>0</InstanceID>
-        </u:Stop>
-    </s:Body>
-</s:Envelope>
-        '''
-
-    def getPositionXml(self):
-        return '''<?xml version="1.0" encoding="utf-8" standalone="no"?>
-    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-        <s:Body>
-            <u:GetPositionInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-                <InstanceID>0</InstanceID>
-                <MediaDuration />
-            </u:GetPositionInfo>
-        </s:Body>
-    </s:Envelope>
-        '''
-
-    def seekToXml(self, sk):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-	<s:Body>
-		<u:Seek xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<InstanceID>0</InstanceID>
-			<Unit>REL_TIME</Unit>
-			<Target>{}</Target>
-		</u:Seek>
-	</s:Body>
-</s:Envelope>
-        '''.format(
-            sk
-        )
-
-    def getDeviceCapabilitiesXml(self):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:GetDeviceCapabilities xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<InstanceID>0</InstanceID>
-		</u:GetDeviceCapabilities>
-	</s:Body>
-</s:Envelope>'''
-
-    def getMediaInfoXml(self):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:GetMediaInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<InstanceID>0</InstanceID>
-		</u:GetMediaInfo>
-	</s:Body>
-</s:Envelope>'''
-
-    def getTransportInfoXml(self):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<InstanceID>0</InstanceID>
-		</u:GetTransportInfo>
-	</s:Body>
-</s:Envelope>'''
-
-    def nextXml(self):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:Next xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<InstanceID>0</InstanceID>
-		</u:Next>
-	</s:Body>
-</s:Envelope>'''
-
-    def previousXml(self):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:Previous xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<InstanceID>0</InstanceID>
-		</u:Previous>
-	</s:Body>
-</s:Envelope>'''
-
-    def setPlayModeXml(self, playMode):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:SetPlayMode xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-			<InstanceID>0</InstanceID>
-			<NewPlayMode>{}</NewPlayMode>
-		</u:SetPlayMode>
-	</s:Body>
-</s:Envelope>'''.format(
-            playMode
-        )
-
-    def getMuteXml(self):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:GetMute xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
-			<InstanceID>0</InstanceID>
-			<Channel>Master</Channel>
-		</u:GetMute>
-	</s:Body>
-</s:Envelope>'''
-
-    def muteXml(self, mute):
-        value = '1' if mute else '0'
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:SetMute xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
-			<InstanceID>0</InstanceID>
-			<Channel>Master</Channel>
-			<DesiredMute>{}</DesiredMute>
-		</u:SetMute>
-	</s:Body>
-</s:Envelope>'''.format(
-            value
-        )
-
-    def getVolumeXml(self):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:GetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
-			<InstanceID>0</InstanceID>
-			<Channel>Master</Channel>
-		</u:GetVolume>
-	</s:Body>
-</s:Envelope>'''
-
-    def volumeXml(self, volume):
-        return '''<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-	<s:Body>
-		<u:SetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
-			<InstanceID>0</InstanceID>
-			<Channel>Master</Channel>
-			<DesiredVolume>{}</DesiredVolume>
-		</u:SetVolume>
-	</s:Body>
-</s:Envelope>'''.format(
-            volume
-        )
-
-
-class xmlReqParser:
-    def __init__(self, data):
-        self.data = data
-
-    def CurrentURI(self):
-        root = ET.fromstring(self.data)
-        namespaces = {'s': 'http://schemas.xmlsoap.org/soap/envelope/'}
-        value = root.findtext('s:Body//CurrentURI', None, namespaces)
-        return value
-
-    def CurrentURIMetaData(self):
-        root = ET.fromstring(self.data)
-        namespaces = {'s': 'http://schemas.xmlsoap.org/soap/envelope/'}
-        value = root.findtext('s:Body//CurrentURIMetaData', None, namespaces)
-        return value
+    def ConnectionManager_scpd(self):
+        text = '''<?xml version="1.0" encoding="utf-8"?>
+<scpd xmlns="urn:schemas-upnp-org:service-1-0">
+  <specVersion>
+    <major>1</major>
+    <minor>0</minor>
+  </specVersion>
+  <actionList>
+    <action>
+      <name>GetProtocolInfo</name>
+      <argumentList>
+        <argument>
+          <name>Source</name>
+          <direction>out</direction>
+          <relatedStateVariable>SourceProtocolInfo</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>Sink</name>
+          <direction>out</direction>
+          <relatedStateVariable>SinkProtocolInfo</relatedStateVariable>
+        </argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetCurrentConnectionIDs</name>
+      <argumentList>
+        <argument>
+          <name>ConnectionIDs</name>
+          <direction>out</direction>
+          <relatedStateVariable>CurrentConnectionIDs</relatedStateVariable>
+        </argument>
+      </argumentList>
+    </action>
+    <action>
+      <name>GetCurrentConnectionInfo</name>
+      <argumentList>
+        <argument>
+          <name>ConnectionID</name>
+          <direction>in</direction>
+          <relatedStateVariable>A_ARG_TYPE_ConnectionID</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>RcsID</name>
+          <direction>out</direction>
+          <relatedStateVariable>A_ARG_TYPE_RcsID</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>AVTransportID</name>
+          <direction>out</direction>
+          <relatedStateVariable>A_ARG_TYPE_AVTransportID</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>ProtocolInfo</name>
+          <direction>out</direction>
+          <relatedStateVariable>A_ARG_TYPE_ProtocolInfo</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>PeerConnectionManager</name>
+          <direction>out</direction>
+          <relatedStateVariable>A_ARG_TYPE_ConnectionManager</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>PeerConnectionID</name>
+          <direction>out</direction>
+          <relatedStateVariable>A_ARG_TYPE_ConnectionID</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>Direction</name>
+          <direction>out</direction>
+          <relatedStateVariable>A_ARG_TYPE_Direction</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>Status</name>
+          <direction>out</direction>
+          <relatedStateVariable>A_ARG_TYPE_ConnectionStatus</relatedStateVariable>
+        </argument>
+      </argumentList>
+    </action>
+  </actionList>
+  <serviceStateTable>
+    <stateVariable sendEvents="yes">
+      <name>SourceProtocolInfo</name>
+      <dataType>string</dataType>
+    </stateVariable>
+    <stateVariable sendEvents="yes">
+      <name>SinkProtocolInfo</name>
+      <dataType>string</dataType>
+    </stateVariable>
+    <stateVariable sendEvents="yes">
+      <name>CurrentConnectionIDs</name>
+      <dataType>string</dataType>
+    </stateVariable>
+    <stateVariable sendEvents="no">
+      <name>A_ARG_TYPE_ConnectionStatus</name>
+      <dataType>string</dataType>
+      <allowedValueList>
+        <allowedValue>OK</allowedValue>
+        <allowedValue>ContentFormatMismatch</allowedValue>
+        <allowedValue>InsufficientBandwidth</allowedValue>
+        <allowedValue>UnreliableChannel</allowedValue>
+        <allowedValue>Unknown</allowedValue>
+      </allowedValueList>
+    </stateVariable>
+    <stateVariable sendEvents="no">
+      <name>A_ARG_TYPE_ConnectionManager</name>
+      <dataType>string</dataType>
+    </stateVariable>
+    <stateVariable sendEvents="no">
+      <name>A_ARG_TYPE_Direction</name>
+      <dataType>string</dataType>
+      <allowedValueList>
+        <allowedValue>Input</allowedValue>
+        <allowedValue>Output</allowedValue>
+      </allowedValueList>
+    </stateVariable>
+    <stateVariable sendEvents="no">
+      <name>A_ARG_TYPE_ProtocolInfo</name>
+      <dataType>string</dataType>
+    </stateVariable>
+    <stateVariable sendEvents="no">
+      <name>A_ARG_TYPE_ConnectionID</name>
+      <dataType>i4</dataType>
+    </stateVariable>
+    <stateVariable sendEvents="no">
+      <name>A_ARG_TYPE_AVTransportID</name>
+      <dataType>i4</dataType>
+    </stateVariable>
+    <stateVariable sendEvents="no">
+      <name>A_ARG_TYPE_RcsID</name>
+      <dataType>i4</dataType>
+    </stateVariable>
+  </serviceStateTable>
+</scpd>
+'''
+        return text
 
 
 class xmlParser:
@@ -1205,625 +1033,722 @@ class xmlParser:
         self.data = data
 
     def parse(self):
-        r = parse.urlparse(self.url)
-        URLBase = r.scheme + '://' + str(r.hostname) + ':' + str(r.port)
-        device = {}
-        info = {
-            'URLBase': URLBase,
-            'device': device,
-        }
         root = ET.fromstring(self.data)
-        for child in root:
-            tag = child.tag.split('}').pop()
-            if tag == 'device':
-                for d in child:
-                    key = d.tag.split('}').pop()
-                    if key == 'deviceType':
-                        device['deviceType'] = d.text
-                    elif key == 'friendlyName':
-                        device['friendlyName'] = d.text
-                    elif key == 'serviceList':
-                        serviceList = []
-                        for service in d:
-                            serviceItem = {}
-                            for sitem in service:
-                                kk = sitem.tag.split('}').pop()
-                                serviceItem[kk] = sitem.text
-                            serviceList.append(serviceItem)
-                        device['serviceList'] = serviceList
-                    else:
-                        pass  # print('ignore device tag ', key)
-            else:
-                pass  # print('ignore tag ', tag)
-        info['device'] = device
-        return info
+        device = root.find('{*}device')
+        if device is None:
+            raise ValueError('无效的设备描述')
+        # 缺少 URLBase 时，controlURL 相对于设备描述文件所在目录。
+        base = (root.findtext('{*}URLBase') or '').strip()
+        base = httpUrl(parse.urljoin(self.url, base or '.'))
+        services = []
+        for service in device.findall('{*}serviceList/{*}service'):
+            services.append({el.tag.split('}')[-1]: (el.text or '').strip() for el in service})
+        return {
+            'URLBase': base,
+            'device': {
+                'deviceType': (device.findtext('{*}deviceType') or '').strip(),
+                'friendlyName': (device.findtext('{*}friendlyName') or '').strip(),
+                'serviceList': services,
+            },
+        }
 
 
 class Device:
     def __init__(self, info):
         self.info = info
-        self.header = {"Content-Type": "text/xml"}
+        self.lock = threading.Lock()
+        self.services = {}
+        for item in info['device']['serviceList']:
+            match = re.fullmatch(
+                r'urn:schemas-upnp-org:service:(AVTransport|RenderingControl):(\d+)',
+                item.get('serviceType', ''),
+            )
+            if not match or not item.get('controlURL'):
+                continue
+            try:
+                url = httpUrl(parse.urljoin(info['URLBase'], item['controlURL']))
+            except ValueError:
+                continue
+            self.services[match[1]] = (url, match[0])
+        info['canCast'] = 'AVTransport' in self.services
 
-    def url(self, actionName):
-        part = ''
-        soapAction = (
-            'RenderingControl' if actionName in rendering_control else 'AVTransport'
-        )
-        for item in self.info['device']['serviceList']:
-            if 'org:service:{}'.format(soapAction) in item['serviceType']:
-                part = item['controlURL']
-        return parse.urljoin(self.info['URLBase'], part)
-
-    def req(self, action, data):
-        controlURL = self.url(action)
-        return Req(self.header).request(controlURL, action, data)
+    def req(self, action, **params):
+        name = 'RenderingControl' if action in rendering_control else 'AVTransport'
+        if name not in self.services:
+            raise ValueError('设备不支持 ' + name)
+        url, serviceType = self.services[name]
+        fields = xmlFields({'InstanceID': 0, **params})
+        data = soapEnvelope(serviceType, action, fields).encode('utf-8')
+        headers = {
+            'Content-Type': 'text/xml; charset="utf-8"',
+            'SOAPAction': f'"{serviceType}#{action}"',
+            'User-Agent': 'UPnP/1.0',
+        }
+        result = _httpOpen(request.Request(url, data, headers))
+        checkFault(result)
+        return result
 
     def setPlayUrl(self, url):
-        data = XmlText().setPlayURLXml(url)
-        return self.req('SetAVTransportURI', data)
+        # 斗鱼tv的dlna server,只能指定直播间ID,必须是如下格式
+        title = url
+        douyu = re.match(r"^https?://(\d+)\?douyu$", url)
+        if douyu:
+            roomId = douyu.group(1)
+            title = f"roomId = {roomId}, line = 0"
+        meta = f'''<DIDL-Lite
+    xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
+    xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmlns:sec="http://www.sec.co.kr/">
+    <item id="false" parentID="1" restricted="0">
+        <dc:title>{htmlEncode(title)}</dc:title>
+        <dc:creator>unknown</dc:creator>
+        <upnp:class>object.item.videoItem</upnp:class>
+        <res protocolInfo="http-get:*:*:*">{htmlEncode(url)}</res>
+    </item>
+</DIDL-Lite>
+'''
+        return self.req('SetAVTransportURI', CurrentURI=url, CurrentURIMetaData=meta)
 
-    def play(
-        self,
-    ):
-        data = XmlText().playActionXml()
-        return self.req('Play', data)
+    def play(self):
+        return self.req('Play', Speed=1)
 
     def pause(self):
-        data = XmlText().pauseActionXml()
-        return self.req('Pause', data)
+        return self.req('Pause')
 
     def stop(self):
-        data = XmlText().stopActionXml()
-        return self.req('Stop', data)
+        return self.req('Stop')
 
     def seek(self, sk):
-        data = XmlText().seekToXml(sk)
-        return self.req('Seek', data)
+        return self.req('Seek', Unit='REL_TIME', Target=sk)
 
     def getPosition(self):
-        data = XmlText().getPositionXml()
-        return self.req('GetPositionInfo', data)
+        return self.req('GetPositionInfo')
 
     def getDeviceCapabilities(self):
-        data = XmlText().getDeviceCapabilitiesXml()
-        return self.req('GetDeviceCapabilities', data)
+        return self.req('GetDeviceCapabilities')
 
     def getMediaInfo(self):
-        data = XmlText().getMediaInfoXml()
-        return self.req('GetMediaInfo', data)
+        return self.req('GetMediaInfo')
 
     def getCurrentTransportActions(self):
-        data = XmlText().getMediaInfoXml()
-        return self.req('GetCurrentTransportActions', data)
+        return self.req('GetCurrentTransportActions')
 
     def getTransportInfo(self):
-        data = XmlText().getTransportInfoXml()
-        return self.req('GetTransportInfo', data)
+        return self.req('GetTransportInfo')
 
     def next(self):
-        data = XmlText().nextXml()
-        return self.req('Next', data)
+        return self.req('Next')
 
     def previous(self):
-        data = XmlText().previousXml()
-        return self.req('Previous', data)
+        return self.req('Previous')
 
     def setPlayMode(self, playMode):
-        data = XmlText().setPlayModeXml(playMode)
-        return self.req('SetPlayMode', data)
+        return self.req('SetPlayMode', NewPlayMode=playMode)
 
     def getMute(self):
-        data = XmlText().getMuteXml()
-        return self.req('GetMute', data)
+        return self.req('GetMute', Channel='Master')
 
     def mute(self, mute):
-        data = XmlText().muteXml(mute)
-        return self.req('SetMute', data)
+        return self.req('SetMute', Channel='Master', DesiredMute=int(bool(mute)))
 
     def getVolume(self):
-        data = XmlText().getVolumeXml()
-        return self.req('GetVolume', data)
+        return self.req('GetVolume', Channel='Master')
 
     def volume(self, volume):
-        data = XmlText().volumeXml(volume)
-        return self.req('SetVolume', data)
+        return self.req('SetVolume', Channel='Master', DesiredVolume=volume)
 
 
-class parser:
-    def __init__(self, data, address, udp_socket):
-        self.address = address
-        self.lines = data.splitlines()
-        self.udp_socket = udp_socket
-
-    def get(self):
-        arr = self.run_method()
-        if arr == None or len(arr) != 3:
-            return '', {}, None
-        return arr
-
-    def run_method(self):
-        method, path, version = self.lines[0].split(' ')
-        method = str(method.replace('-', '')).upper()
-        self.lines = self.lines[1:]
-        if not hasattr(self, method):
-            if method == "HTTP/1.1" or method == "HTTP/1.0":
-                return self.NOTIFY()
-            print("method not found", method, path, version)
-            return
-        return getattr(self, method)()
-
-    # 收到别人的查询消息
-    def MSEARCH(self):
-        data = xmlreplayer.alive()
-        # 每个SSDP包都会新建parser实例,socket必须即发即关,否则持续泄漏文件描述符
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.sendto(data.encode(), self.address)
-            s.close()
-        except Exception as e:
-            print("udp sendto error:"+str(e))
-
-    # 别人发出了存活广播,我们在此过滤投屏设备
-    def NOTIFY(self):
-        for line in self.lines:
-            arr = line.split(':', 1)
-            if len(arr) != 2:
-                continue
-            key = arr[0].strip().upper()
-            value = arr[1].strip()
-            if key == "LOCATION":
-                return self.getInfo(value)
-
-    def getInfo(self, url):
-        data = ReqGet(url)
-        if data is None:
-            return
-        info = xmlParser(url, data).parse()
-        return url, info, Device(info)
-
-
-class ListenWorker(threading.Thread):
-    def __init__(self, onfound):
-        threading.Thread.__init__(self)
-        self.daemon = True
-        self.onfound = onfound
-
-    def run(self):
-        self.search()
-        self.listen()
-
-    def listen(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        # 允许端口复用
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
-        # 绑定监听多播数据包的端口
-        s.bind(('0.0.0.0', 1900))
-        # 声明该socket为多播类型
-        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
-        # 加入多播组，组地址由第三个参数制定
-        mreq = struct.pack(
-            "4sl", socket.inet_aton('239.255.255.250'), socket.INADDR_ANY
-        )
-        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-        while True:
-            try:
-                data, address = s.recvfrom(2048)
-                self.parse(data, address, None)
-            except Exception as e:
-                traceback.print_exc()
-
-    def parse(self, data, address, udp_socket):
-        url, info, item = parser(data.decode(), address, udp_socket).get()
-        if url != '' and item != None:
-            self.onfound(url, info, item)
-
-    def search(self):
-        def ondata(data, address, udp_socket):
-            try:
-                self.parse(data, address, udp_socket)
-
-            except Exception as e:
-                traceback.print_exc()
-
-        SearchWorker(ondata).start()
-
-
-class SearchWorker(threading.Thread):
-    def __init__(self, ondata):
-        threading.Thread.__init__(self)
-        self.daemon = True
-        self.ondata = ondata
-        self.udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp_socket.setblocking(False)
-        self.udp_socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
-
-    def run(self):
-        while True:
-            self.search("ssdp:all")
-            self.sendNotify("urn:schemas-upnp-org:service:RenderingControl:1")
-            self.search("urn:schemas-upnp-org:service:AVTransport:1")
-            self.sendNotify("urn:schemas-upnp-org:service:AVTransport:1")
-            self.search("urn:schemas-upnp-org:device:MediaRenderer:1")
-            self.sendNotify("urn:schemas-upnp-org:device:MediaRenderer:1")
-            self.sendNotify("upnp:rootdevice")
-
-    def sendUdp(self, data):
-        udp_socket = self.udp_socket
-        try:
-            udp_socket.sendto(data.encode(), ('239.255.255.250', 1900))
-        except Exception as e:
-            print("udp send error:"+str(e))
-            return
-        # MX窗口内循环收取响应,否则多设备场景下每个M-SEARCH只读到一条回复,会漏发现设备
-        # socket是非阻塞的,窗口外晚到的响应会留在缓冲区,被下一轮sendUdp读走
-        deadline = time.time() + 2
-        while time.time() < deadline:
-            try:
-                data, address = udp_socket.recvfrom(2048)
-                self.ondata(data, address, udp_socket)
-            except BlockingIOError:
-                time.sleep(0.1)
-            except Exception as e:
-                break
-
-    def search(self, st):
-        text = '\r\n'.join(
-            [
-                'M-SEARCH * HTTP/1.1',
-                'HOST: 239.255.255.250:1900',
-                'MAN: "ssdp:discover"',
-                'MX: 5',
-                'ST: {}'.format(st),
-                '',
-                '',
-            ]
-        )
-        self.sendUdp(text)
-
-    def sendNotify(self, nt):
-        text = '\r\n'.join(
-            [
-                'NOTIFY * HTTP/1.1',
-                'HOST: 239.255.255.250:1900',
-                'CACHE-CONTROL: max-age=30',
-                'LOCATION: http://{}:{}/dlna/info.xml'.format(localIp, host[1]),
-                'NT: {}'.format(nt),
-                'NTS: ssdp:alive',
-                'SERVER: Python Dlna Server',
-                'USN: uuid:{}::{}'.format(uuid, nt),
-                '',
-                '',
-            ]
-        )
-        self.sendUdp(text)
+@dataclass
+class Discovery:
+    udn: str
+    expires: float
+    refresh: float = 0
+    device: Device | None = None
 
 
 class Dlna:
     def __init__(self):
         self.devices = {}
-        self.infos = {}
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.closed = threading.Event()
 
     def start(self):
-        ListenWorker(self.onFound).start()
+        threading.Thread(target=self.listen, daemon=True).start()
 
-    def onFound(self, url, info, item):
-        self.infos[url] = info
-        self.devices[url] = item
+    def close(self):
+        with self.lock:
+            self.closed.set()
+            self.devices.clear()
+        self.pool.shutdown(wait=False)
+
+    def expire(self, now, udn=None):
+        for url, entry in list(self.devices.items()):
+            if entry.expires <= now or (udn and entry.udn == udn):
+                del self.devices[url]
 
     def getInfos(self):
-        return self.infos
+        with self.lock:
+            self.expire(time.monotonic())
+            return {url: entry.device.info for url, entry in self.devices.items() if entry.device}
 
     def getDevice(self, url):
-        return self.devices.get(url)
+        with self.lock:
+            entry = self.devices.get(url)
+            if entry and entry.expires > time.monotonic():
+                return entry.device
+
+    def describe(self, url, entry):
+        # 设备描述请求不能阻塞 SSDP 收包。只缓存成功解析的结果。
+        with self.lock:
+            if self.devices.get(url) is not entry or entry.expires <= time.monotonic():
+                return
+        try:
+            data = _httpOpen(url, timeout=5)
+            device = Device(xmlParser(url, data).parse())
+        except (OSError, HTTPException, ET.ParseError, LookupError, ValueError):
+            with self.lock:
+                entry.refresh = time.monotonic() + 5
+            return
+        with self.lock:
+            if entry.device is None or entry.device.info != device.info:
+                entry.device = device
+            entry.refresh = time.monotonic() + 300
+
+    def announce(self, headers):
+        now = time.monotonic()
+        udn = headers.get('USN', '').split('::')[0]
+        if udn == UDN:
+            return
+        if headers.get('NTS', '').lower() == 'ssdp:byebye':
+            with self.lock:
+                self.expire(now, udn)
+            return
+        try:
+            url = httpUrl(headers.get('LOCATION', ''))
+        except ValueError:
+            return
+        age = re.search(
+            r'max-age\s*=\s*(\d{1,9})\b', headers.get('CACHE-CONTROL', ''), re.IGNORECASE
+        )
+        expires = now + (min(int(age[1]), 1800) if age else 180)
+        with self.lock:
+            if self.closed.is_set():
+                return
+            self.expire(now)
+            if expires <= now:
+                self.devices.pop(url, None)
+                return
+            entry = self.devices.get(url)
+            if entry is None:
+                if len(self.devices) >= 128:
+                    return
+                entry = self.devices[url] = Discovery(udn, expires)
+            entry.expires = expires
+            if entry.refresh <= now:
+                entry.refresh = float('inf')
+                self.pool.submit(self.describe, url, entry)
+
+    def receive(self, sock):
+        data, address = sock.recvfrom(8192)
+        lines = data.decode('utf-8', 'replace').splitlines()
+        if not lines:
+            return
+        headers = {}
+        for line in lines[1:]:
+            key, sep, value = line.partition(':')
+            if sep:
+                headers[key.strip().upper()] = value.strip()
+        first = lines[0].upper()
+        if first.startswith(('HTTP/1.1 200', 'HTTP/1.0 200', 'NOTIFY ')):
+            self.announce(headers)
+        elif first.startswith('M-SEARCH '):
+            st = headers.get('ST', '').lower()
+            for target in TARGETS:
+                if st in ('ssdp:all', target.lower()):
+                    sock.sendto(xmlreplayer.alive(target).encode(), address)
+
+    def advertise(self, sock):
+        for target in ('ssdp:all', SERVICE + 'AVTransport:1', RENDERER):
+            msg = (
+                'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n'
+                f'MAN: "ssdp:discover"\r\nMX: 3\r\nST: {target}\r\n\r\n'
+            )
+            sock.sendto(msg.encode(), SSDP_ADDR)
+        for target in TARGETS:
+            msg = (
+                'NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n'
+                f'CACHE-CONTROL: max-age=60\r\nLOCATION: http://{localIp}:{host[1]}/dlna/info.xml\r\n'
+                f'NT: {target}\r\nNTS: ssdp:alive\r\nSERVER: Python/3 UPnP/1.0 DLNA/1.0\r\n'
+                f'USN: {usn(target)}\r\n\r\n'
+            )
+            sock.sendto(msg.encode(), SSDP_ADDR)
+
+    def listen(self):
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as search,
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener,
+        ):
+            search.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
+            sockets = [search]
+            try:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if hasattr(socket, 'SO_REUSEPORT'):
+                    try:
+                        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                    except OSError:
+                        pass
+                listener.bind(('', SSDP_ADDR[1]))
+                group = socket.inet_aton(SSDP_ADDR[0]) + socket.inet_aton('0.0.0.0')
+                listener.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group)
+                sockets.append(listener)
+            except OSError as exc:
+                print('SSDP 组播监听失败，继续主动搜索', exc)
+            # 在两次搜索之间持续接收所有响应，网络断开时避免空转。
+            deadline = 0
+            while not self.closed.is_set():
+                try:
+                    if time.monotonic() >= deadline:
+                        deadline = time.monotonic() + 15
+                        self.advertise(search)
+                    delay = max(0, deadline - time.monotonic())
+                    ready, _, _ = select.select(sockets, [], [], min(delay, 1))
+                    for sock in ready:
+                        if not self.closed.is_set():
+                            self.receive(sock)
+                except OSError as exc:
+                    print('SSDP 收发失败', exc)
+                    time.sleep(1)
 
 
-class ThreadingSimpleServer(ThreadingMixIn, HTTPServer):
-    daemon_threads = True
+class SoapError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 
-class PlayStatus:
-    playing = None
-    stoped = True
-    url = ""
-    meta = ""
+def parseTime(value):
+    match = re.fullmatch(r'([0-9]{1,6}):([0-5][0-9]):([0-5][0-9])(?:\.[0-9]+)?', value)
+    if not match:
+        raise ValueError('时间格式应为 HH:MM:SS')
+    h, m, s = map(int, match.groups())
+    return h * 3600 + m * 60 + s
+
+
+def formatTime(sec):
+    sec = max(0, int(sec))
+    return f'{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}'
+
+
+def mediaDuration(meta, url):
+    # 直播流和未提供时长的媒体使用零时长，避免伪造进度。
+    if meta:
+        try:
+            for res in ET.fromstring(meta).iterfind('.//{*}res'):
+                if res.get('duration') and (not res.text or res.text.strip() == url):
+                    return parseTime(res.get('duration'))
+        except (ET.ParseError, ValueError, LookupError):
+            pass
+    return 0
+
+
+class LocalPlayer:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.process = None
+        self.url = ''
+        self.meta = ''
+        self.duration = 0
+        self.started = 0
+        self.paused = None
+        self.volume = 100
+        self.muted = False
+
+    def state(self):
+        if self.process and self.process.poll() is None:
+            return 'PAUSED_PLAYBACK' if self.paused is not None else 'PLAYING'
+        return 'STOPPED' if self.url else 'NO_MEDIA_PRESENT'
+
+    def elapsed(self):
+        if self.state() not in ('PLAYING', 'PAUSED_PLAYBACK'):
+            return 0
+        now = self.paused if self.paused is not None else time.monotonic()
+        return max(0, now - self.started)
+
+    def stop(self):
+        if self.process and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=2)
+        self.process = None
+        self.paused = None
+
+    def pause(self):
+        if not hasattr(signal, 'SIGSTOP'):
+            raise SoapError(701, 'Pause is unavailable on this platform')
+        if self.state() == 'PLAYING':
+            self.process.send_signal(signal.SIGSTOP)
+            self.paused = time.monotonic()
+        elif self.state() != 'PAUSED_PLAYBACK':
+            raise SoapError(701, 'No active playback')
+
+    def start(self, offset=0, paused=False):
+        if not self.url:
+            raise SoapError(701, 'No media present')
+        # ffplay 无控制接口，跳转或修改音量时从指定位置重新打开媒体。
+        args = player.copy()
+        volume = 0 if self.muted else self.volume
+        exe = os.path.splitext(os.path.basename(args[0]))[0].lower()
+        if exe == 'ffplay':
+            args.extend(['-volume', str(volume)])
+            if offset:
+                args.extend(['-ss', str(offset)])
+        elif exe == 'mpv':
+            args.extend(['--volume=' + str(volume), '--start=' + str(offset)])
+        elif offset or volume != 100:
+            raise SoapError(701, 'Unsupported player option')
+        self.stop()
+        self.process = subprocess.Popen(
+            args + [self.url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.started = time.monotonic() - offset
+        if paused:
+            self.pause()
+
+    def transport(self, action, params):
+        state = self.state()
+        if action == 'GetTransportInfo':
+            return {
+                'CurrentTransportState': state,
+                'CurrentTransportStatus': 'OK',
+                'CurrentSpeed': 1,
+            }
+        if action == 'GetMediaInfo':
+            return {
+                'NrTracks': int(bool(self.url)),
+                'MediaDuration': formatTime(self.duration),
+                'CurrentURI': self.url,
+                'CurrentURIMetaData': self.meta,
+                'NextURI': '',
+                'NextURIMetaData': '',
+                'PlayMedium': 'NETWORK' if self.url else 'NONE',
+                'RecordMedium': 'NOT_IMPLEMENTED',
+                'WriteStatus': 'NOT_IMPLEMENTED',
+            }
+        if action == 'GetPositionInfo':
+            elapsed = formatTime(self.elapsed())
+            return {
+                'Track': int(bool(self.url)),
+                'TrackDuration': formatTime(self.duration),
+                'TrackMetaData': self.meta,
+                'TrackURI': self.url,
+                'RelTime': elapsed,
+                'AbsTime': elapsed,
+                'RelCount': 2147483647,
+                'AbsCount': 2147483647,
+            }
+        if action == 'GetCurrentTransportActions':
+            actions = ['Play'] if self.url else []
+            if state in ('PLAYING', 'PAUSED_PLAYBACK'):
+                actions += ['Stop', 'Seek']
+                if state == 'PLAYING' and hasattr(signal, 'SIGSTOP'):
+                    actions.append('Pause')
+            return {'Actions': ','.join(actions)}
+        if action == 'GetDeviceCapabilities':
+            return {
+                'PlayMedia': 'NETWORK',
+                'RecMedia': 'NOT_IMPLEMENTED',
+                'RecQualityModes': 'NOT_IMPLEMENTED',
+            }
+        if action == 'GetTransportSettings':
+            return {'PlayMode': 'NORMAL', 'RecQualityMode': 'NOT_IMPLEMENTED'}
+        if action == 'SetAVTransportURI':
+            url = httpUrl(params['CurrentURI'].strip())
+            meta = params.get('CurrentURIMetaData', '')
+            self.url, self.meta = url, meta
+            self.duration = mediaDuration(meta, url)
+            # 保持对只发送 SetAVTransportURI 的投屏端的兼容。
+            self.start()
+        elif action == 'Stop':
+            self.stop()
+        elif action == 'Pause':
+            self.pause()
+        elif action == 'Play':
+            if state == 'PAUSED_PLAYBACK':
+                self.process.send_signal(signal.SIGCONT)
+                self.started += time.monotonic() - self.paused
+                self.paused = None
+            elif state != 'PLAYING':
+                self.start()
+        elif action == 'Seek':
+            if params.get('Unit') not in ('REL_TIME', 'ABS_TIME'):
+                raise SoapError(710, 'Seek mode not supported')
+            target = parseTime(params['Target'])
+            if self.duration and target > self.duration:
+                raise SoapError(711, 'Illegal seek target')
+            if state not in ('PLAYING', 'PAUSED_PLAYBACK'):
+                raise SoapError(701, 'No active playback')
+            self.start(target, state == 'PAUSED_PLAYBACK')
+        elif action == 'SetPlayMode':
+            if params['NewPlayMode'] != 'NORMAL':
+                raise SoapError(712, 'Play mode not supported')
+        else:
+            raise SoapError(401, 'Invalid Action')
+        return {}
+
+    def rendering(self, action, params):
+        if action == 'GetVolume':
+            return {'CurrentVolume': self.volume}
+        if action == 'GetMute':
+            return {'CurrentMute': int(self.muted)}
+        if action == 'GetVolumeDB':
+            return {
+                'CurrentVolume': round(5120 * math.log10(self.volume / 100))
+                if self.volume
+                else -32768
+            }
+        if action == 'GetVolumeDBRange':
+            return {'MinValue': -32768, 'MaxValue': 0}
+        if action == 'ListPresets':
+            return {'CurrentPresetNameList': 'FactoryDefaults'}
+        oldVolume = 0 if self.muted else self.volume
+        if action == 'SetVolume':
+            volume = int(params['DesiredVolume'])
+            if not 0 <= volume <= 100:
+                raise SoapError(601, 'Volume out of range')
+            self.volume = volume
+        elif action == 'SetMute':
+            self.muted = {
+                '1': True,
+                '0': False,
+                'true': True,
+                'false': False,
+                'yes': True,
+                'no': False,
+            }[params['DesiredMute'].lower()]
+        elif action == 'SelectPreset' and params['PresetName'] == 'FactoryDefaults':
+            self.volume, self.muted = 100, False
+        else:
+            raise SoapError(401, 'Invalid Action')
+        state = self.state()
+        if oldVolume != (0 if self.muted else self.volume) and state in (
+            'PLAYING',
+            'PAUSED_PLAYBACK',
+        ):
+            self.start(self.elapsed(), state == 'PAUSED_PLAYBACK')
+        return {}
+
+
+def connectionInfo(action, params):
+    if action == 'GetProtocolInfo':
+        return {'Source': '', 'Sink': 'http-get:*:*:*'}
+    if action == 'GetCurrentConnectionIDs':
+        return {'ConnectionIDs': 0}
+    if action == 'GetCurrentConnectionInfo':
+        if params.get('ConnectionID', '0') != '0':
+            raise SoapError(706, 'Invalid connection reference')
+        return {
+            'RcsID': 0,
+            'AVTransportID': 0,
+            'ProtocolInfo': 'http-get:*:*:*',
+            'PeerConnectionManager': '',
+            'PeerConnectionID': -1,
+            'Direction': 'Input',
+            'Status': 'OK',
+        }
+    raise SoapError(401, 'Invalid Action')
+
+
+localPlayer = LocalPlayer()
+
+
+def parseSoap(data):
+    body = ET.fromstring(data).find('{*}Body')
+    if body is None or len(body) != 1:
+        raise ValueError('Invalid SOAP body')
+    node = body[0]
+    params = {el.tag.split('}')[-1]: el.text or '' for el in node}
+    if params.pop('InstanceID', '0') != '0':
+        raise SoapError(718, 'Invalid InstanceID')
+    return node.tag.split('}')[-1], params
+
+
+def allowedOrigin(origin, host):
+    # 原生 DLNA 客户端不带 Origin，直接打开 index.html 时 Origin 为 null。
+    if not origin or origin == 'null':
+        return True
+    try:
+        url = parse.urlsplit(httpUrl(origin))
+        if url.netloc == host or url.hostname == 'localhost' or url.hostname.endswith('.local'):
+            return True
+        return ipaddress.ip_address(url.hostname).is_private
+    except ValueError:
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        try:
-            req = parse.urlparse(self.path)
-            path = req.path
-            query = parse.parse_qs(req.query)
-            if path.startswith('/info'):
-                return self.info(query)
-            if path.startswith('/dlna/info.xml'):
-                return self.respdesc()
-            if path.startswith('/dlna/AVTransport_scpd.xml'):
-                return self.AVTransport_scpd()
-            if path.startswith('/dlna/RenderingControl_scpd.xml'):
-                return self.RenderingControl_scpd()
+    timeout = 15
 
-            return self.index()
-        except Exception as e:
-            traceback.print_exc()
-            self.send_error(500, str(e), str(e))
+    def log_request(self, code='-', size='-'):
+        # 不将可能包含签名、令牌的媒体地址写到访问日志中。
+        path = getattr(self, 'path', '').partition('?')[0]
+        self.log_message('%s %s %s', self.command, path, code)
+
+    def respond(self, body, contentType, status=200):
+        self.send_response(status)
+        self.send_header('Content-Type', contentType + '; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        origin = self.headers.get('Origin')
+        if origin and allowedOrigin(origin, self.headers.get('Host')):
+            self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def sendXml(self, data, status=200):
+        self.respond(data.encode('utf-8'), 'text/xml', status)
+
+    def sendJson(self, obj):
+        self.respond(json.dumps(obj, ensure_ascii=False).encode('utf-8'), 'application/json')
+
+    def do_GET(self):
+        path = self.path.partition('?')[0]
+        if path == '/info':
+            if not allowedOrigin(self.headers.get('Origin'), self.headers.get('Host')):
+                return self.send_error(403)
+            return self.sendJson(dlna.getInfos())
+        if path == '/dlna/info.xml':
+            return self.sendXml(xmlreplayer.desc())
+        for name in SERVICES:
+            if path == f'/dlna/{name}_scpd.xml':
+                return self.sendXml(getattr(xmlreplayer, name + '_scpd')())
+        if path == '/favicon.ico':
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path not in ('/', '/index.html'):
+            return self.send_error(404)
+        try:
+            with open(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), 'index.html'), 'rb'
+            ) as f:
+                data = f.read()
+        except OSError:
+            return self.send_error(404)
+        self.respond(data, 'text/html')
 
     def do_POST(self):
+        if not allowedOrigin(self.headers.get('Origin'), self.headers.get('Host')):
+            return self.send_error(403)
+        path, _, query = self.path.partition('?')
+        for name in SERVICES:
+            if path == f'/dlna/_urn:schemas-upnp-org:service:{name}_control':
+                return self.control(name)
+        if path not in ('/play', '/pause', '/stop', '/position', '/seek'):
+            return self.send_error(404)
         try:
-            req = parse.urlparse(self.path)
-            path = req.path
-            query = parse.parse_qs(req.query)
-            if path.startswith('/play'):
-                return self.play(query)
-            if path.startswith('/pause'):
-                return self.pause(query)
-            if path.startswith('/stop'):
-                return self.stop(query)
-            if path.startswith('/position'):
-                return self.position(query)
-            if path.startswith('/seek'):
-                return self.seek(query)
-            if path.startswith(
-                '/dlna/_urn:schemas-upnp-org:service:AVTransport_control'
-            ):
-                body = self.rfile.read(int(self.headers['content-length']))
-                return self.execPlay(body.decode())
+            params = dict(parse.parse_qsl(query, keep_blank_values=True))
+            device = dlna.getDevice(params.get('url'))
+            if device is None:
+                raise ValueError('设备已离线或不存在')
+            # 一个投屏请求包含两条指令，避免其它控制请求插入两者之间。
+            with device.lock:
+                if path == '/play' and 'playUrl' in params:
+                    result = device.setPlayUrl(httpUrl(params['playUrl'].strip()))
+                    device.play()
+                elif path == '/seek':
+                    target = params.get('seek', '')
+                    parseTime(target)
+                    result = device.seek(target)
+                else:
+                    actions = {
+                        '/pause': device.pause,
+                        '/play': device.play,
+                        '/stop': device.stop,
+                        '/position': device.getPosition,
+                    }
+                    result = actions[path]()
+        except (OSError, HTTPException, ValueError) as exc:
+            return self.sendJson({'code': -1, 'msg': str(exc)})
+        self.sendJson({'code': 0, 'msg': result.decode('utf-8', 'replace')})
 
-            return self.notfound()
-        except Exception as e:
-            traceback.print_exc()
-            self.send_error(500, str(e), str(e))
+    def control(self, service):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= MAX_XML_SIZE:
+                raise ValueError('Invalid Content-Length')
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError('Incomplete SOAP body')
+            action, params = parseSoap(body)
+            with localPlayer.lock:
+                if service == 'AVTransport':
+                    values = localPlayer.transport(action, params)
+                elif service == 'RenderingControl':
+                    values = localPlayer.rendering(action, params)
+                else:
+                    values = connectionInfo(action, params)
+        except SoapError as exc:
+            return self.fault(exc.code, str(exc))
+        except (ET.ParseError, ValueError, LookupError):
+            return self.fault(402, 'Invalid Args')
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.log_error('Player error: %s', exc)
+            return self.fault(501, 'Player error')
+        self.sendXml(xmlreplayer.actionResp(action, service, xmlFields(values)))
+
+    def fault(self, code, message):
+        self.sendXml(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>'
+            '<detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0">'
+            f'<errorCode>{code}</errorCode><errorDescription>{htmlEncode(message)}</errorDescription>'
+            '</UPnPError></detail></s:Fault></s:Body></s:Envelope>',
+            500,
+        )
 
     def do_SUBSCRIBE(self):
-        print(self.headers)
-        print('do_SUBSCRIBE')
+        timeout = self.headers.get('TIMEOUT', '')
+        if not re.fullmatch(r'Second-[0-9]+', timeout, re.IGNORECASE):
+            timeout = 'Second-1800'
+        sid = self.headers.get('SID', '')
+        if not re.fullmatch(r'uuid:[a-f0-9-]+', sid, re.IGNORECASE):
+            sid = 'uuid:' + str(uuid4())
         self.send_response(200)
-        self.send_header('TIMEOUT', 'Second-3600')
-        self.send_header('SID', 'uuid:f392-a153-571c-e10b')
+        self.send_header('TIMEOUT', timeout)
+        self.send_header('SID', sid)
         self.send_header('Content-Length', '0')
         self.end_headers()
 
-    def respdesc(self):
-        data = xmlreplayer.desc()
+    def do_UNSUBSCRIBE(self):
         self.send_response(200)
-        self.send_header('Content-type', 'text/xml')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Content-Length', '0')
         self.end_headers()
-        self.wfile.write(data.encode())
-
-    def AVTransport_scpd(self):
-        data = xmlreplayer.AVTransport_scpd()
-        self.send_response(200)
-        self.send_header('Content-type', 'text/xml')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(data.encode())
-
-    def RenderingControl_scpd(self):
-        data = xmlreplayer.RenderingControl_scpd()
-        self.send_response(200)
-        self.send_header('Content-type', 'text/xml')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(data.encode())
-
-    def execPlay(self, data):
-        if 'GetTransportInfo' in data:
-            data = xmlreplayer.trans()
-            self.send_response(200)
-            self.send_header('Content-type', 'text/xml')
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            self.wfile.write(data.encode())
-            return
-        if 'u:Stop' in data:
-            if PlayStatus.playing:
-                try:
-                    PlayStatus.playing.kill()
-                    PlayStatus.playing.wait()
-                except Exception:
-                    pass
-                PlayStatus.stoped = True
-                print('local stop ', PlayStatus.url)
-            data = xmlreplayer.stop()
-            self.send_response(200)
-            self.send_header('Content-type', 'text/xml')
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            self.wfile.write(data.encode())
-            return
-        if 'u:Pause' in data:
-            data = xmlreplayer.pause()
-            self.send_response(200)
-            self.send_header('Content-type', 'text/xml')
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            self.wfile.write(data.encode())
-            return
-        if 'u:Play' in data:
-            data = xmlreplayer.playresp()
-            self.send_response(200)
-            self.send_header('Content-type', 'text/xml')
-            self.send_header('Access-Control-Allow-Origin', '*')
-
-            self.end_headers()
-            self.wfile.write(data.encode())
-            return
-        if 'u:Seek' in data:
-            data = xmlreplayer.seekresp()
-            self.send_response(200)
-            self.send_header('Content-type', 'text/xml')
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            self.wfile.write(data.encode())
-            return
-        if 'u:GetMediaInfo' in data:
-            data = xmlreplayer.mediainfo()
-            self.send_response(200)
-            self.send_header('Content-type', 'text/xml')
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            self.wfile.write(data.encode())
-            return
-        if 'u:GetPositionInfo' in data:
-            data = xmlreplayer.postioninfo()
-            self.send_response(200)
-            self.send_header('Content-type', 'text/xml')
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            self.wfile.write(data.encode())
-            return
-        reqParser = xmlReqParser(data)
-        url = reqParser.CurrentURI()
-        meta = reqParser.CurrentURIMetaData()
-        if url is None:
-            print(self.headers)
-            print(data)
-            self.notfound()
-            return
-        print('local play ', url)
-        # 先停掉上一个播放进程再启动,避免短暂双实例抢占音频设备
-        if PlayStatus.playing:
-            try:
-                PlayStatus.playing.kill()
-                PlayStatus.playing.wait()
-            except Exception:
-                pass
-        # URL作为独立参数传入,严禁拼接shell字符串,否则局域网内构造的URL可导致命令注入
-        ret = subprocess.Popen(player + [url])
-        PlayStatus.playing = ret  # type: ignore
-        PlayStatus.stoped = False
-        PlayStatus.url = url
-        PlayStatus.meta = meta or ""
-        data = xmlreplayer.setUriResp()
-        self.send_response(200)
-        self.send_header('Content-type', 'text/xml')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(data.encode())
-
-    def index(self):
-        self.send_response(200)
-        self.send_header('Content-type', 'text/html')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        with open("index.html", "rb") as f:
-            self.wfile.write(f.read())
-
-    def notfound(self):
-        self.send_response(404)
-        self.send_header('Content-type', 'text/plain')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(b'404 not found')
-
-    def info(self, query):
-        self.send_response(200)
-        self.send_header('Content-type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(json.dumps(dlna.getInfos()).encode())
-
-    def play(self, query):
-        url = query.get('url')
-        if url is None:
-            return self.err('error params')
-        url = url[0]
-        device = dlna.getDevice(url)
-        if device is None:
-            return self.err('no device')
-        playUrl = query.get('playUrl')
-        if playUrl is None or playUrl[0] is None:
-            # recover play
-            ret = device.play()
-            self.ok(ret.decode())
-            return
-        playUrl = playUrl[0]
-        print('remote play ', playUrl)
-        ret = device.setPlayUrl(playUrl)
-        device.play()
-        return self.ok(ret.decode())
-
-    def pause(self, query):
-        url = query.get('url')
-        if url is None:
-            return self.err('error params')
-        url = url[0]
-        device = dlna.getDevice(url)
-        if device is None:
-            return self.err('no device')
-        ret = device.pause()
-        return self.ok(ret.decode())
-
-    def stop(self, query):
-        url = query.get('url')
-        if url is None:
-            return self.err('error params')
-        url = url[0]
-        device = dlna.getDevice(url)
-        if device is None:
-            return self.err('no device')
-        ret = device.stop()
-        return self.ok(ret.decode())
-
-    def position(self, query):
-        url = query.get('url')
-        if url is None:
-            return self.err('error params')
-        url = url[0]
-        device = dlna.getDevice(url)
-        if device is None:
-            return self.err('no device')
-        ret = device.getPosition()
-        return self.ok(ret.decode())
-
-    def seek(self, query):
-        url = query.get('url')
-        if url is None:
-            return self.err('error params')
-        url = url[0]
-        sk = query.get('seek')
-        if sk is None:
-            return self.err('error params')
-        sk = sk[0]
-        device = dlna.getDevice(url)
-        if device is None:
-            return self.err('no device')
-        ret = device.seek(sk)
-        return self.ok(ret.decode())
-
-    def err(self, err):
-        self.send_response(200)
-        self.send_header('Content-type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(json.dumps({'code': -1, 'msg': err}).encode())
-
-    def ok(self, msg):
-        self.send_response(200)
-        self.send_header('Content-type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(json.dumps({'code': 0, 'msg': msg}).encode())
 
 
 if __name__ == '__main__':
-    try:
-        localIp = getLocalIp()
-        host = (localIp, 8888)
-        xmlreplayer = XmlReplay(
-            localIp, host[1], "dlna({}:{})".format(localIp, host[1])
-        )
-        dlna = Dlna()
+    localIp = getLocalIp()
+    host = (localIp, 8888)
+    xmlreplayer = XmlReplay(*host, 'dlna({}:{})'.format(*host))
+    dlna = Dlna()
+    with ExitStack() as stack:
+        server = stack.enter_context(ThreadingHTTPServer(host, Handler))
+        if localIp != '127.0.0.1':
+            loopback = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', host[1]), Handler))
+            threading.Thread(target=loopback.serve_forever, daemon=True).start()
+            stack.callback(loopback.shutdown)
         dlna.start()
-        server = ThreadingSimpleServer(host, Handler)
-
-        def local(ip, port):
-            ThreadingSimpleServer((ip, port), Handler).serve_forever()
-
-        _thread.start_new_thread(local, ('127.0.0.1', host[1]))
-        print("Starting server, listen at: %s:%s" % host)
-        server.serve_forever()
-    except KeyboardInterrupt:
-        sys.exit()
+        stack.callback(dlna.close)
+        print(f'Starting server, listen at: {localIp}:{host[1]}')
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            with localPlayer.lock:
+                localPlayer.stop()

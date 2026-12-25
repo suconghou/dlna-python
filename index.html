@@ -1,303 +1,1713 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 
 <head>
     <meta charset="UTF-8">
-    <meta http-equiv="X-UA-Compatible" content="IE=edge">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>DLNA</title>
-    <link href="https://fonts.googleapis.com/css?family=Roboto:100,300,400,500,700,900" rel="stylesheet">
-    <link href="https://gcore.jsdelivr.net/npm/@mdi/font@4.x/css/materialdesignicons.min.css" rel="stylesheet">
-    <link href="https://gcore.jsdelivr.net/npm/vuetify@2.x/dist/vuetify.min.css" rel="stylesheet">
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, minimal-ui">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="dark">
+    <title>DLNA 投屏</title>
     <style>
-        [v-cloak] {
+        :root {
+            color-scheme: dark;
+            --bg: #0a0f1e;
+            --panel: rgba(18, 27, 48, .78);
+            --line: rgba(140, 160, 220, .14);
+            --line-strong: rgba(140, 160, 220, .26);
+            --text: #e9eefc;
+            --muted: #8e9ab9;
+            --faint: #8998bb;
+            --accent: #6c8cff;
+            --accent-grad: linear-gradient(135deg, #6c8cff, #38bdf8);
+            --ok: #34d399;
+            --warn: #fbbf24;
+            --err: #f87171;
+            --radius: 16px;
+            --shadow: 0 18px 40px -22px rgba(0, 0, 0, .75);
+            --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+            scrollbar-width: thin;
+            scrollbar-color: rgba(142, 154, 185, .4) transparent;
+        }
+
+        *::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+
+        *::-webkit-scrollbar-thumb {
+            background: rgba(142, 154, 185, .38);
+            border-radius: 999px;
+        }
+
+        *::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        html,
+        body {
+            margin: 0;
+            min-height: 100%;
+        }
+
+        body {
+            font-family: var(--font);
+            color: var(--text);
+            background:
+                radial-gradient(1000px 600px at 85% -10%, rgba(108, 140, 255, .16), transparent 60%),
+                radial-gradient(800px 500px at 0% 10%, rgba(45, 212, 191, .10), transparent 55%),
+                var(--bg);
+            background-attachment: fixed;
+            line-height: 1.5;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        button,
+        input {
+            font: inherit;
+            color: inherit;
+        }
+
+        button {
+            cursor: pointer;
+        }
+
+        .icon {
+            width: 18px;
+            height: 18px;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 1.8;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+            flex: none;
+        }
+
+        [hidden] {
+            display: none !important;
+        }
+
+        /* ---------- top bar ---------- */
+        .topbar {
+            position: sticky;
+            top: 0;
+            z-index: 20;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            padding: 14px clamp(16px, 4vw, 32px);
+            background: rgba(10, 15, 30, .72);
+            backdrop-filter: blur(14px) saturate(140%);
+            -webkit-backdrop-filter: blur(14px) saturate(140%);
+            border-bottom: 1px solid var(--line);
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            min-width: 0;
+        }
+
+        .brand-mark {
+            width: 38px;
+            height: 38px;
+            border-radius: 12px;
+            display: grid;
+            place-items: center;
+            background: var(--accent-grad);
+            color: #fff;
+            box-shadow: 0 10px 24px -12px rgba(56, 189, 248, .8);
+            flex: none;
+        }
+
+        .brand-mark .icon {
+            width: 21px;
+            height: 21px;
+            stroke-width: 2;
+        }
+
+        .brand-text {
+            min-width: 0;
+        }
+
+        .brand-text h1 {
+            margin: 0;
+            font-size: 17px;
+            font-weight: 650;
+            letter-spacing: .2px;
+            white-space: nowrap;
+        }
+
+        .brand-text p {
+            margin: 2px 0 0;
+            font-size: 12px;
+            color: var(--muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .top-actions {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex: none;
+        }
+
+        .pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 12px;
+            border-radius: 999px;
+            border: 1px solid var(--line);
+            background: rgba(18, 27, 48, .7);
+            font-size: 12px;
+            color: var(--muted);
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .pill .dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--warn);
+            box-shadow: 0 0 0 4px rgba(251, 191, 36, .14);
+            flex: none;
+        }
+
+        .pill.is-ok {
+            color: #b9f5dc;
+            border-color: rgba(52, 211, 153, .28);
+        }
+
+        .pill.is-ok .dot {
+            background: var(--ok);
+            box-shadow: 0 0 0 4px rgba(52, 211, 153, .14);
+        }
+
+        .pill.is-scan .dot {
+            animation: pulse 1.4s ease-in-out infinite;
+        }
+
+        .pill.is-error {
+            color: #fecaca;
+            border-color: rgba(248, 113, 113, .3);
+        }
+
+        .pill.is-error .dot {
+            background: var(--err);
+            box-shadow: 0 0 0 4px rgba(248, 113, 113, .14);
+        }
+
+        @keyframes pulse {
+
+            0%,
+            100% {
+                opacity: 1;
+                transform: scale(1);
+            }
+
+            50% {
+                opacity: .35;
+                transform: scale(.82);
+            }
+        }
+
+        /* ---------- buttons ---------- */
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 7px;
+            height: 36px;
+            padding: 0 13px;
+            border-radius: 10px;
+            border: 1px solid var(--line);
+            background: rgba(30, 42, 72, .62);
+            color: var(--text);
+            font-size: 13px;
+            font-weight: 520;
+            white-space: nowrap;
+            transition: background .16s, border-color .16s, opacity .16s, transform .08s, filter .16s;
+            user-select: none;
+        }
+
+        .btn:hover:not(:disabled) {
+            background: rgba(44, 60, 100, .72);
+            border-color: var(--line-strong);
+        }
+
+        .btn:active:not(:disabled) {
+            transform: translateY(1px);
+        }
+
+        .btn:disabled {
+            opacity: .38;
+            cursor: not-allowed;
+        }
+
+        .btn:focus-visible,
+        .input:focus-visible,
+        .history-item:focus-visible,
+        .icon-btn:focus-visible {
+            outline: 2px solid rgba(108, 140, 255, .8);
+            outline-offset: 2px;
+        }
+
+        .btn.primary {
+            border-color: transparent;
+            background: var(--accent-grad);
+            color: #fff;
+            box-shadow: 0 10px 22px -14px rgba(56, 189, 248, .9);
+            font-weight: 600;
+        }
+
+        .btn.primary:hover:not(:disabled) {
+            filter: brightness(1.08);
+        }
+
+        .btn.ghost {
+            background: transparent;
+        }
+
+        .btn.ghost:hover:not(:disabled) {
+            background: rgba(44, 60, 100, .5);
+        }
+
+        .btn.is-loading {
+            opacity: .68;
+            pointer-events: none;
+        }
+
+        .btn .icon {
+            width: 16px;
+            height: 16px;
+        }
+
+        .icon-btn {
+            width: 34px;
+            height: 34px;
+            display: grid;
+            place-items: center;
+            border-radius: 10px;
+            border: 1px solid transparent;
+            background: transparent;
+            color: var(--muted);
+            transition: background .16s, color .16s;
+        }
+
+        .icon-btn:hover {
+            background: rgba(44, 60, 100, .6);
+            color: var(--text);
+        }
+
+        .spinning {
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
+
+        /* ---------- layout ---------- */
+        main {
+            max-width: 1180px;
+            margin: 0 auto;
+            padding: clamp(18px, 3vw, 30px) clamp(16px, 4vw, 32px) 60px;
+        }
+
+        .empty {
+            padding-top: 4px;
+        }
+
+        .empty-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+            gap: 18px;
+        }
+
+        .skeleton {
+            height: 238px;
+            border-radius: var(--radius);
+            border: 1px solid var(--line);
+            background: linear-gradient(100deg, rgba(20, 30, 54, .7) 20%, rgba(38, 54, 92, .65) 40%, rgba(20, 30, 54, .7) 60%);
+            background-size: 220% 100%;
+            animation: shimmer 1.5s ease-in-out infinite;
+        }
+
+        @keyframes shimmer {
+            0% {
+                background-position: 130% 0;
+            }
+
+            100% {
+                background-position: -90% 0;
+            }
+        }
+
+        .empty-text {
+            margin: 26px 0 0;
+            text-align: center;
+            font-size: 14px;
+            color: var(--text);
+            font-weight: 520;
+        }
+
+        #remote-base {
+            margin: 0 auto 16px;
+            overflow-wrap: anywhere;
+        }
+
+        .empty-hint {
+            margin: 8px auto 0;
+            max-width: 540px;
+            text-align: center;
+            font-size: 12px;
+            color: var(--muted);
+            line-height: 1.7;
+        }
+
+        .device-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+            gap: 18px;
+            align-items: start;
+        }
+
+        /* ---------- device card ---------- */
+        .card {
+            position: relative;
+            min-width: 0;
+            border-radius: var(--radius);
+            border: 1px solid var(--line);
+            background: linear-gradient(180deg, rgba(26, 38, 68, .82), rgba(15, 23, 44, .86));
+            box-shadow: var(--shadow);
+            padding: 18px;
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            transition: border-color .2s, background .2s;
+        }
+
+        .card:hover {
+            border-color: var(--line-strong);
+        }
+
+        .card-head {
+            display: grid;
+            grid-template-columns: auto minmax(0, 1fr) auto;
+            align-items: center;
+            gap: 4px 12px;
+            min-width: 0;
+        }
+
+        .device-icon {
+            grid-row: 1 / 3;
+            width: 42px;
+            height: 42px;
+            border-radius: 12px;
+            display: grid;
+            place-items: center;
+            background: rgba(108, 140, 255, .14);
+            color: #a5b8ff;
+            border: 1px solid rgba(108, 140, 255, .22);
+            flex: none;
+        }
+
+        .device-icon .icon {
+            width: 22px;
+            height: 22px;
+        }
+
+        .device-name {
+            margin: 0;
+            font-size: 15px;
+            font-weight: 620;
+            line-height: 1.35;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .device-meta {
+            grid-column: 2 / -1;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+            font-size: 12px;
+            color: var(--muted);
+        }
+
+        .type-tag {
+            flex: none;
+            max-width: 100%;
+            overflow: hidden;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+            padding: 1px 7px;
+            border-radius: 6px;
+            background: rgba(108, 140, 255, .13);
+            color: #a9b9ff;
+            font-size: 11px;
+            font-weight: 550;
+            letter-spacing: .2px;
+        }
+
+        .device-addr {
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-family: var(--mono);
+            font-size: 11px;
+            color: var(--faint);
+        }
+
+        .badge {
+            flex: none;
+            padding: 3px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 560;
+            white-space: nowrap;
+        }
+
+        .badge-ok {
+            background: rgba(52, 211, 153, .13);
+            color: #86efc9;
+            border: 1px solid rgba(52, 211, 153, .25);
+        }
+
+        .badge-off {
+            background: rgba(248, 113, 113, .11);
+            color: #fca5a5;
+            border: 1px solid rgba(248, 113, 113, .24);
+        }
+
+        .card.unsupported {
+            order: 1;
+        }
+
+        .card.unsupported .actions,
+        .card.unsupported .status {
             display: none;
+        }
+
+        .services {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            min-height: 22px;
+        }
+
+        .chip {
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            padding: 2px 8px;
+            border-radius: 6px;
+            border: 1px solid var(--line);
+            background: rgba(16, 25, 46, .55);
+            font-size: 11px;
+            color: var(--muted);
+            white-space: nowrap;
+        }
+
+        .chip-more {
+            color: #a9b9ff;
+        }
+
+        .actions {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 8px;
+        }
+
+        .actions .btn {
+            width: 100%;
+            min-width: 0;
+            padding: 0 8px;
+        }
+
+        .actions .btn.primary {
+            grid-column: 1 / -1;
+        }
+
+        .status {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding: 12px 13px;
+            border-radius: 12px;
+            border: 1px solid var(--line);
+            background: rgba(9, 14, 28, .55);
+            height: 86px;
+            justify-content: center;
+        }
+
+        .status-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            font-size: 12px;
+            line-height: 18px;
+            white-space: nowrap;
+        }
+
+        .status-label {
+            color: var(--muted);
+            flex: none;
+        }
+
+        .status-time {
+            color: #c5d0ee;
+            font-variant-numeric: tabular-nums;
+            font-family: var(--mono);
+            font-size: 11px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .progress {
+            height: 6px;
+            border-radius: 999px;
+            background: rgba(140, 160, 220, .16);
+            overflow: hidden;
+        }
+
+        .progress-fill {
+            height: 100%;
+            width: 100%;
+            border-radius: inherit;
+            background: var(--accent-grad);
+            transform-origin: left center;
+            transform: scaleX(0);
+            transition: transform .45s cubic-bezier(.22, .61, .36, 1);
+        }
+
+        .status-url {
+            font-size: 12px;
+            line-height: 18px;
+            color: #b7c4e4;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+        }
+
+        /* ---------- dialog ---------- */
+        .dialog {
+            border: 0;
+            padding: 0;
+            background: transparent;
+            color: var(--text);
+            max-width: min(540px, calc(100vw - 28px));
+            width: 100%;
+            margin: auto;
+            max-height: calc(100vh - 28px);
+            max-height: calc(100dvh - 28px);
+            overflow: auto;
+            border-radius: 20px;
+        }
+
+        .dialog::backdrop {
+            background: rgba(4, 8, 18, .62);
+            backdrop-filter: blur(4px);
+            -webkit-backdrop-filter: blur(4px);
+        }
+
+        .dialog-card {
+            background: linear-gradient(180deg, rgba(28, 41, 74, .98), rgba(14, 22, 42, .98));
+            border: 1px solid var(--line-strong);
+            border-radius: 20px;
+            padding: 22px;
+            box-shadow: 0 32px 80px -28px rgba(0, 0, 0, .9);
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            animation: dialogIn .18s ease-out;
+        }
+
+        @keyframes dialogIn {
+            from {
+                opacity: 0;
+                transform: translateY(10px) scale(.98);
+            }
+
+            to {
+                opacity: 1;
+                transform: none;
+            }
+        }
+
+        .dialog-head {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 12px;
+        }
+
+        .dialog-head h2 {
+            margin: 0;
+            font-size: 17px;
+            font-weight: 650;
+        }
+
+        .dialog-sub {
+            margin: 3px 0 0;
+            font-size: 12px;
+            color: var(--muted);
+        }
+
+        .target-line {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 11px;
+            border-radius: 10px;
+            background: rgba(108, 140, 255, .1);
+            border: 1px solid rgba(108, 140, 255, .2);
+            font-size: 12px;
+        }
+
+        .target-label {
+            color: var(--muted);
+            flex: none;
+        }
+
+        .target-name {
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-weight: 600;
+            color: #c7d4ff;
+        }
+
+        .field-label {
+            font-size: 12px;
+            color: var(--muted);
+            font-weight: 550;
+            margin-bottom: -6px;
+        }
+
+        .input {
+            width: 100%;
+            height: 42px;
+            padding: 0 13px;
+            border-radius: 10px;
+            border: 1px solid var(--line-strong);
+            background: rgba(8, 13, 26, .7);
+            color: var(--text);
+            font-size: 13px;
+            font-family: var(--mono);
+            transition: border-color .16s, box-shadow .16s;
+        }
+
+        .input::placeholder {
+            color: var(--faint);
+            font-family: var(--font);
+        }
+
+        .input:focus {
+            outline: none;
+            border-color: rgba(108, 140, 255, .75);
+            box-shadow: 0 0 0 3px rgba(108, 140, 255, .16);
+        }
+
+        .input.has-error {
+            border-color: rgba(248, 113, 113, .75);
+            box-shadow: 0 0 0 3px rgba(248, 113, 113, .14);
+        }
+
+        .field-error {
+            margin: -8px 0 0;
+            min-height: 16px;
+            line-height: 16px;
+            font-size: 12px;
+            color: #fca5a5;
+            overflow-wrap: anywhere;
+        }
+
+        .history {
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+            min-height: 0;
+        }
+
+        .history-label {
+            font-size: 11px;
+            color: var(--faint);
+        }
+
+        .history-list {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-height: 132px;
+            overflow: auto;
+        }
+
+        .history-item {
+            flex: none;
+            text-align: left;
+            padding: 7px 10px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: rgba(16, 25, 46, .5);
+            color: var(--muted);
+            font-size: 11px;
+            font-family: var(--mono);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            transition: background .16s, color .16s, border-color .16s;
+        }
+
+        .history-item:hover {
+            background: rgba(44, 60, 100, .6);
+            color: var(--text);
+            border-color: var(--line-strong);
+        }
+
+        .dialog-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 10px;
+            margin-top: 2px;
+        }
+
+        .dialog-actions .btn {
+            height: 38px;
+            padding: 0 16px;
+        }
+
+        /* ---------- toasts ---------- */
+        .toasts {
+            position: fixed;
+            right: 18px;
+            bottom: 18px;
+            z-index: 50;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            align-items: flex-end;
+            pointer-events: none;
+            max-width: calc(100vw - 36px);
+        }
+
+        .toast {
+            overflow-wrap: anywhere;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            max-width: 360px;
+            padding: 10px 14px;
+            border-radius: 12px;
+            border: 1px solid var(--line-strong);
+            background: rgba(20, 31, 56, .96);
+            box-shadow: 0 16px 40px -18px rgba(0, 0, 0, .85);
+            font-size: 13px;
+            color: var(--text);
+            animation: toastIn .2s ease-out;
+            transition: opacity .2s, transform .2s;
+        }
+
+        .toast .icon {
+            width: 16px;
+            height: 16px;
+        }
+
+        .toast-ok .icon {
+            color: var(--ok);
+        }
+
+        .toast-error .icon {
+            color: var(--err);
+        }
+
+        .toast-error {
+            border-color: rgba(248, 113, 113, .3);
+        }
+
+        .toast-out {
+            opacity: 0;
+            transform: translateY(6px);
+        }
+
+        @keyframes toastIn {
+            from {
+                opacity: 0;
+                transform: translateY(8px);
+            }
+
+            to {
+                opacity: 1;
+                transform: none;
+            }
+        }
+
+        /* ---------- responsive ---------- */
+        @media (max-width: 640px) {
+            .brand-text p {
+                display: none;
+            }
+
+            .pill {
+                padding: 5px 10px;
+                font-size: 11px;
+            }
+
+            .card {
+                padding: 15px;
+            }
+
+            .actions .btn {
+                padding: 0 4px;
+                gap: 4px;
+                font-size: 12px;
+                height: 40px;
+            }
+
+            .empty-grid {
+                grid-template-columns: 1fr;
+            }
+
+            .empty-grid .skeleton:nth-child(n+3) {
+                display: none;
+            }
+
+            .toasts {
+                left: 14px;
+                right: 14px;
+                align-items: stretch;
+                max-width: none;
+            }
+
+            .toast {
+                max-width: none;
+            }
+        }
+
+        @media (max-width: 359px) {
+            .actions {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+
+        @media (max-width: 420px) {
+            .brand-text h1 {
+                font-size: 15px;
+            }
+
+            .brand {
+                gap: 7px;
+            }
+
+            #refresh-btn span {
+                display: none;
+            }
+
+            .input {
+                font-size: 16px;
+            }
+
+            .topbar {
+                gap: 8px;
+            }
+
+            .pill {
+                max-width: 138px;
+                overflow: hidden;
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            * {
+                animation-duration: .01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: .01ms !important;
+            }
         }
     </style>
 </head>
 
 <body>
-    <div id="app" v-cloak>
-        <v-app>
-            <v-main>
-                <v-container v-if="!Object.keys(info).length">
-                    探测中...
-                    <v-sheet color="grey lighten-4" class="pa-3">
-                        <v-skeleton-loader class="mx-auto" max-width="300" type="card"></v-skeleton-loader>
-                    </v-sheet>
-                </v-container>
-                <v-container v-for="(item,index) in info" :key="index">
-                    <v-card>
-                        <v-responsive :aspect-ratio="60/10">
-                            <v-chip class="ma-2" color="pink" label text-color="white">
-                                <v-icon left>
-                                    mdi-label
-                                </v-icon>
-                                地址
-                            </v-chip>
-                            <v-chip class="ma-2" color="cyan" label text-color="white">
-                                {{item.URLBase}}
-                            </v-chip>
-                            <v-divider></v-divider>
+    <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+        <symbol id="i-tv" viewBox="0 0 24 24">
+            <rect x="2.5" y="5" width="19" height="13" rx="2" />
+            <path d="M8 21h8" />
+            <path d="M12 18v3" />
+        </symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24">
+            <path d="M20 11a8 8 0 0 0-14.9-4M4 4v4h4" />
+            <path d="M4 13a8 8 0 0 0 14.9 4M20 20v-4h-4" />
+        </symbol>
+        <symbol id="i-cast" viewBox="0 0 24 24">
+            <path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6" />
+            <path d="M2 12a9 9 0 0 1 8 8" />
+            <path d="M2 16a5 5 0 0 1 4 4" />
+            <path d="M2 20h.01" />
+        </symbol>
+        <symbol id="i-play" viewBox="0 0 24 24">
+            <path d="m7 4 13 8-13 8V4Z" />
+        </symbol>
+        <symbol id="i-pause" viewBox="0 0 24 24">
+            <path d="M9 5v14M15 5v14" />
+        </symbol>
+        <symbol id="i-stop" viewBox="0 0 24 24">
+            <rect x="6" y="6" width="12" height="12" rx="1.5" />
+        </symbol>
+        <symbol id="i-back" viewBox="0 0 24 24">
+            <path d="M19 20 9 12l10-8v16Z" />
+            <path d="M5 19V5" />
+        </symbol>
+        <symbol id="i-forward" viewBox="0 0 24 24">
+            <path d="m5 4 10 8-10 8V4Z" />
+            <path d="M19 5v14" />
+        </symbol>
+        <symbol id="i-activity" viewBox="0 0 24 24">
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+        </symbol>
+        <symbol id="i-close" viewBox="0 0 24 24">
+            <path d="M18 6 6 18M6 6l12 12" />
+        </symbol>
+        <symbol id="i-check" viewBox="0 0 24 24">
+            <path d="M20 6 9 17l-5-5" />
+        </symbol>
+        <symbol id="i-alert" viewBox="0 0 24 24">
+            <path d="M12 9v4M12 17h.01" />
+            <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+        </symbol>
+    </svg>
 
-                            <template v-if="item.device">
+    <header class="topbar">
+        <div class="brand">
+            <div class="brand-mark" aria-hidden="true">
+                <svg class="icon"><use href="#i-cast"></use></svg>
+            </div>
+            <div class="brand-text">
+                <h1>DLNA 投屏</h1>
+                <p>局域网设备发现 · 媒体推送 · 播放控制</p>
+            </div>
+        </div>
+        <div class="top-actions">
+            <span class="pill is-scan" id="conn-pill"><span class="dot"></span><span id="conn-text" role="status">正在连接</span></span>
+            <button class="btn ghost" id="refresh-btn" type="button" title="刷新设备列表" aria-label="刷新设备列表">
+                <svg class="icon" id="refresh-icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                <span>刷新</span>
+            </button>
+        </div>
+    </header>
 
-                                <v-chip class="ma-2" color="primary" label text-color="white">
-                                    <v-icon left>
-                                        mdi-devices
-                                    </v-icon>
-                                    设备
-                                </v-chip>
-                                <v-chip class="ma-2" color="deep-purple accent-4" label text-color="white">
-                                    {{item.device.deviceType}}
-                                </v-chip>
-                                <v-chip class="ma-2" color="success" label text-color="white">
-                                    {{item.device.friendlyName}}
-                                </v-chip>
-                            </template>
+    <main>
+        <p class="empty-hint" id="remote-base" hidden></p>
+        <section class="empty" id="empty-state">
+            <div class="empty-grid" aria-hidden="true">
+                <div class="skeleton"></div>
+                <div class="skeleton"></div>
+                <div class="skeleton"></div>
+            </div>
+            <p class="empty-text" id="scan-tip">正在搜索局域网内的 DLNA 设备…</p>
+            <p class="empty-hint">请确保目标设备与运行服务的电脑处于同一局域网，并在防火墙中放行 Python 的 8888 端口与 UDP 1900 端口。</p>
+        </section>
+        <section class="device-grid" id="device-list" hidden></section>
+    </main>
 
-                            <v-divider></v-divider>
+    <dialog id="cast-dialog" class="dialog" aria-labelledby="dialog-title">
+        <form class="dialog-card" id="cast-form" novalidate>
+            <div class="dialog-head">
+                <div>
+                    <h2 id="dialog-title">投屏到设备</h2>
+                    <p class="dialog-sub">输入媒体地址，由目标设备直接拉流播放</p>
+                </div>
+                <button type="button" class="icon-btn" id="dialog-close" aria-label="关闭">
+                    <svg class="icon"><use href="#i-close"></use></svg>
+                </button>
+            </div>
+            <div class="target-line">
+                <span class="target-label">目标设备</span>
+                <span class="target-name" id="target-name"></span>
+            </div>
+            <label class="field-label" for="play-url">播放地址</label>
+            <input class="input" id="play-url" type="url" inputmode="url" placeholder="http://192.168.1.10/video.mp4"
+                autocomplete="off" spellcheck="false" aria-describedby="url-error" required>
+            <p class="field-error" id="url-error" aria-live="polite"></p>
+            <div class="history" id="history" hidden>
+                <span class="history-label">最近使用</span>
+                <div class="history-list" id="history-list"></div>
+            </div>
+            <div class="dialog-actions">
+                <button type="button" class="btn ghost" id="dialog-cancel">取消</button>
+                <button type="submit" class="btn primary" id="dialog-submit">
+                    <svg class="icon" aria-hidden="true"><use href="#i-cast"></use></svg>
+                    <span>开始投屏</span>
+                </button>
+            </div>
+        </form>
+    </dialog>
 
-                            <v-chip class="ma-2" color="primary" label text-color="white">
-                                <v-icon left>
-                                    mdi-access-point
-                                </v-icon>
-                                服务
-                            </v-chip>
+    <div class="toasts" id="toasts" aria-live="polite"></div>
 
+    <template id="card-tpl">
+        <article class="card">
+            <div class="card-head">
+                <div class="device-icon" aria-hidden="true">
+                    <svg class="icon"><use href="#i-tv"></use></svg>
+                </div>
+                <h2 class="device-name"></h2>
+                <span class="badge"></span>
+                <div class="device-meta">
+                    <span class="type-tag"></span>
+                    <span class="device-addr"></span>
+                </div>
+            </div>
+            <div class="services" hidden></div>
+            <div class="actions">
+                <button class="btn primary act-cast" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-cast"></use></svg><span>投屏</span>
+                </button>
+                <button class="btn act-play" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg><span>播放</span>
+                </button>
+                <button class="btn act-pause" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg><span>暂停</span>
+                </button>
+                <button class="btn act-stop" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg><span>停止</span>
+                </button>
+                <button class="btn ghost act-back" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-back"></use></svg><span>快退 10s</span>
+                </button>
+                <button class="btn ghost act-fwd" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-forward"></use></svg><span>快进 10s</span>
+                </button>
+                <button class="btn ghost act-refresh" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg><span>刷新状态</span>
+                </button>
+            </div>
+            <div class="status">
+                <div class="status-head">
+                    <span class="status-label">播放进度</span>
+                    <span class="status-time">--:--:-- / --:--:--</span>
+                </div>
+                <div class="progress" role="progressbar" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                    <div class="progress-fill"></div>
+                </div>
+                <div class="status-url">尚未获取播放状态</div>
+            </div>
+        </article>
+    </template>
 
-                            <v-container v-if="item.device && item.device.serviceList">
-                                <div v-for="(service,i) in item.device.serviceList" :key="i">
-                                    <v-chip class="ma-2" color="deep-purple accent-4" label text-color="white">
-                                        {{service.serviceType}}
-                                    </v-chip>
-                                    <v-chip class="ma-2" color="success" label text-color="white">
-                                        {{service.serviceId}}
-                                    </v-chip>
-                                </div>
-                                <div v-if="support(item.device.serviceList)">
-                                    <v-btn depressed color="success" @click="()=>{dialog=true;currItem=index}">
-                                        投屏
-                                    </v-btn>
-                                    <v-btn depressed color="primary" @click="play(index)">
-                                        播放
-                                    </v-btn>
-                                    <v-btn depressed color="error" @click="pause(index)">
-                                        暂停
-                                    </v-btn>
-                                    <v-btn depressed color="error" @click="stop(index)">
-                                        停止
-                                    </v-btn>
-                                    <v-btn depressed color="info" @click="goto(index,10)">
-                                        快进10秒
-                                    </v-btn>
-                                    <v-btn depressed color="info" @click="goto(index,-10)">
-                                        快退10秒
-                                    </v-btn>
-                                    <v-btn depressed color="info" @click="position(index)">
-                                        更新当前状态
-                                    </v-btn>
-                                    <v-container v-if="status[index]">
-                                        <v-progress-linear rounded striped height="20" :value="status[index].percent">
-                                            <template v-slot:default="{ value }">
-                                                <strong>{{status[index].percent}}%</strong>
-                                            </template>
-                                        </v-progress-linear>
-                                        <br>
-                                        <v-alert type="success" style="word-break: break-all;">
-                                            {{status[index].currentURL}}
-                                            <br>
-                                            {{status[index].absTime}} / {{status[index].duration}}
-
-                                        </v-alert>
-
-                                    </v-container>
-
-                                </div>
-
-
-                            </v-container>
-
-
-
-                    </v-card>
-                </v-container>
-
-                <v-dialog v-model="dialog" persistent max-width="600px">
-                    <v-card>
-                        <v-card-title>
-                            <span class="text-h5">填写播放地址</span>
-                        </v-card-title>
-                        <v-card-text>
-                            <v-container>
-                                <v-row>
-                                    <v-col cols="12">
-                                        <v-text-field label="http://" v-model="playUrl" required></v-text-field>
-                                    </v-col>
-                                </v-row>
-                            </v-container>
-                        </v-card-text>
-                        <v-card-actions>
-                            <v-spacer></v-spacer>
-                            <v-btn color="blue darken-1" text @click="dialog = false">
-                                关闭
-                            </v-btn>
-                            <v-btn color="primary darken-1" text @click="()=>{dialog = false;setUrl()}">
-                                确认
-                            </v-btn>
-                        </v-card-actions>
-                    </v-card>
-                </v-dialog>
-                <v-snackbar v-model="snackbar" :timeout="2000">
-                    {{ snackbarText }}
-                </v-snackbar>
-            </v-main>
-        </v-app>
-    </div>
-
-    <script src="https://gcore.jsdelivr.net/npm/vue@2.x/dist/vue.min.js"></script>
-    <script src="https://gcore.jsdelivr.net/npm/vuetify@2.x/dist/vuetify.min.js"></script>
     <script>
-        var baseUrl = sessionStorage.getItem("baseUrl") || '';
-        new Vue({
-            el: '#app',
-            vuetify: new Vuetify(),
-            data() {
-                return {
-                    dialog: false,
-                    info: {},
-                    playUrl: '',
-                    currItem: {},
-                    snackbar: false,
-                    snackbarText: '',
-                    status: {}
-                }
-            },
-            async mounted() {
-                await this.init()
-            },
-            methods: {
-                async init() {
-                    await this.reload();
-                    setInterval(this.reload, 5e3);
-                },
-                async reload() {
-                    try {
-                        const res = await fetch(baseUrl + '/info')
-                        const data = await res.json()
-                        this.info = data;
-                    } catch (e) {
-                        console.warn(e)
-                    }
-                },
-                async setUrl() {
-                    const url = this.currItem;
-                    const playUrl = this.playUrl;
-                    if (!url || !/^https?:\/\/.+$/.test(playUrl)) {
-                        return this.alert("请输入正确的URL地址");
-                    }
-                    const res = await fetch(baseUrl + '/play?url=' + url + '&playUrl=' + playUrl, { method: 'POST' });
-                    const data = await res.json()
-                    if (data.code != 0) {
-                        return this.alert(msg);
-                    }
-                },
-                async play(url) {
-                    const res = await fetch(baseUrl + '/play?url=' + url, { method: 'POST' });
-                    const data = await res.json()
-                    if (data.code != 0) {
-                        return this.alert(msg);
-                    }
-                },
-                async pause(url) {
-                    const res = await fetch(baseUrl + '/pause?url=' + url, { method: 'POST' });
-                    const data = await res.json()
-                    if (data.code != 0) {
-                        return this.alert(msg);
-                    }
-                },
-                async stop(url) {
-                    const res = await fetch(baseUrl + '/stop?url=' + url, { method: 'POST' });
-                    const data = await res.json()
-                    if (data.code != 0) {
-                        return this.alert(msg);
-                    }
-                },
-                async position(url) {
-                    const res = await fetch(baseUrl + '/position?url=' + url, { method: 'POST' });
-                    if (res.status !== 200) {
-                        return;
-                    }
-                    const data = await res.json()
-                    if (data.code != 0) {
-                        return this.alert(msg);
-                    }
-                    const parser = new DOMParser();
-                    const doc = parser.parseFromString(data.msg, "application/xml");
-                    const status = this.parseStatus(doc)
-                    this.status[url] = status;
-                    this.$forceUpdate();
-                },
-                async goto(url, t) {
-                    await this.position(url)
-                    const status = this.status[url];
-                    const time = status.absTimeInt + t;
-                    const h = Math.floor(time / 3600);
-                    const m = Math.floor((time - 3600 * h) / 60);
-                    const s = time - 3600 * h - 60 * m;
-                    const str = `${this.z(h)}:${this.z(m)}:${this.z(s)}`
-                    const res = await fetch(baseUrl + '/seek?url=' + url + '&seek=' + str, { method: 'POST' });
-                    const data = await res.json()
-                    setTimeout(() => {
-                        this.position(url);
-                    }, 1200)
-                    if (data.code != 0) {
-                        return this.alert(msg);
-                    }
-                },
-                z(n) {
-                    if (n > 9) {
-                        return n;
-                    }
-                    return `0${n}`;
-                },
-                parseStatus(doc) {
-                    const duration = doc.querySelector('TrackDuration').textContent
-                    const currentURL = doc.querySelector('TrackURI').textContent
-                    const absTime = doc.querySelector('AbsTime').textContent
-                    const durationInt = this.timeToInt(duration);
-                    const absTimeInt = this.timeToInt(absTime);
-                    const percent = (absTimeInt && durationInt) ? Math.round(absTimeInt / durationInt * 100) : 0;
-                    return {
-                        duration,
-                        currentURL,
-                        absTime,
-                        durationInt,
-                        absTimeInt,
-                        percent,
-                    }
-                },
-                timeToInt(timeStr) {
-                    const arr = timeStr.split(':')
-                    let sum = 0;
-                    for (let i = 0; i < arr.length; i++) {
-                        sum += Number(arr[i]) * Math.pow(60, arr.length - i - 1)
-                    }
-                    return sum;
-                },
-                support(list) {
-                    return list.some(item => {
-                        return item.serviceId.indexOf('AVTransport') > -1;
-                    });
-                },
-                alert(msg) {
-                    this.snackbarText = msg;
-                    this.snackbar = true;
-                }
+        (() => {
+            'use strict';
 
+            const $ = (sel, root = document) => root.querySelector(sel);
+            const POLL_MS = 5000;
+            const WATCH_MS = 1500;
+            const SVG_NS = 'http://www.w3.org/2000/svg';
+
+            // 支持 ?base=http://192.168.1.2:8888，直接打开文件时连接本机服务。
+            const baseUrl = (() => {
+                const param = new URLSearchParams(location.search).get('base');
+                let base = param;
+                try {
+                    if (param === null) base = sessionStorage.getItem('dlna.base') ?? sessionStorage.getItem('baseUrl');
+                } catch (_) { }
+                const fallback = location.protocol === 'file:' ? 'http://127.0.0.1:8888' : '';
+                if (param === '') {
+                    try { sessionStorage.setItem('dlna.base', ''); } catch (_) { }
+                }
+                if (!base) return fallback;
+                try {
+                    const url = new URL(base);
+                    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash) {
+                        return fallback;
+                    }
+                    const address = url.href.replace(/\/+$/, '');
+                    if (param) {
+                        try { sessionStorage.setItem('dlna.base', address); } catch (_) { }
+                    }
+                    return address;
+                } catch (_) {
+                    return fallback;
+                }
+            })();
+            const STORAGE_HISTORY = baseUrl ? 'dlna.history:' + baseUrl : 'dlna.history';
+            if (baseUrl) {
+                $('#remote-base').hidden = false;
+                $('#remote-base').textContent = '当前连接的服务为 ' + baseUrl;
             }
-        })
+
+            const state = {
+                devices: new Map(),
+                loading: false,
+                firstPoll: true,
+                pending: null,
+            };
+
+            const els = {
+                list: $('#device-list'),
+                empty: $('#empty-state'),
+                scanTip: $('#scan-tip'),
+                connPill: $('#conn-pill'),
+                connText: $('#conn-text'),
+                refreshBtn: $('#refresh-btn'),
+                refreshIcon: $('#refresh-icon'),
+                cardTpl: $('#card-tpl'),
+                dialog: $('#cast-dialog'),
+                form: $('#cast-form'),
+                targetName: $('#target-name'),
+                urlInput: $('#play-url'),
+                urlError: $('#url-error'),
+                history: $('#history'),
+                historyList: $('#history-list'),
+                submitBtn: $('#dialog-submit'),
+                dialogClose: $('#dialog-close'),
+                dialogCancel: $('#dialog-cancel'),
+                toasts: $('#toasts'),
+            };
+
+            /* ---------------- helpers ---------------- */
+
+            function icon(id) {
+                const svg = document.createElementNS(SVG_NS, 'svg');
+                svg.setAttribute('class', 'icon');
+                svg.setAttribute('aria-hidden', 'true');
+                const use = document.createElementNS(SVG_NS, 'use');
+                use.setAttribute('href', '#' + id);
+                svg.appendChild(use);
+                return svg;
+            }
+
+            function toast(message, type = 'success') {
+                const node = document.createElement('div');
+                node.className = 'toast ' + (type === 'error' ? 'toast-error' : 'toast-ok');
+                node.setAttribute('role', 'status');
+                node.appendChild(icon(type === 'error' ? 'i-alert' : 'i-check'));
+                const text = document.createElement('span');
+                text.textContent = message;
+                node.appendChild(text);
+                const limit = window.innerWidth <= 640 ? 1 : 2;
+                while (els.toasts.children.length >= limit) {
+                    els.toasts.firstElementChild.remove();
+                }
+                els.toasts.appendChild(node);
+                setTimeout(() => {
+                    node.classList.add('toast-out');
+                    setTimeout(() => node.remove(), 220);
+                }, 2800);
+            }
+
+            function parseTime(str) {
+                const match = /^(?:(\d{1,6}):)?([0-5]?\d):([0-5]\d)(?:\.\d+)?$/.exec(str);
+                if (!match) return null;
+                return Number(match[1] || 0) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+            }
+
+            function formatTime(sec) {
+                sec = Math.max(0, Math.floor(sec));
+                const h = Math.floor(sec / 3600);
+                const m = Math.floor((sec % 3600) / 60);
+                const s = sec % 60;
+                const z = (n) => String(n).padStart(2, '0');
+                return `${z(h)}:${z(m)}:${z(s)}`;
+            }
+
+            /* ---------------- api ---------------- */
+
+            async function requestJson(path, options, timeout = 6000) {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), timeout);
+                try {
+                    const res = await fetch(baseUrl + path, { ...options, signal: controller.signal, cache: 'no-store' });
+                    if (!res.ok) throw new Error('请求失败 (' + res.status + ')');
+                    return await res.json();
+                } catch (err) {
+                    if (controller.signal.aborted) throw new Error('请求超时，请稍后重试');
+                    if (err instanceof TypeError) throw new Error('无法连接服务');
+                    if (err instanceof SyntaxError) throw new Error('响应格式错误');
+                    throw err;
+                } finally {
+                    clearTimeout(timer);
+                }
+            }
+
+            async function apiCall(device, action, params = {}) {
+                const query = new URLSearchParams({ url: device.key, ...params });
+                const data = await requestJson('/' + action + '?' + query, { method: 'POST' }, params.playUrl ? 23000 : 12000);
+                if (data.code !== 0) throw new Error(data.msg || '操作失败');
+                return data.msg;
+            }
+
+            /* ---------------- status rendering ---------------- */
+
+            function parsePositionXml(xml) {
+                const doc = new DOMParser().parseFromString(xml || '', 'application/xml');
+                const find = (name) => doc.getElementsByTagNameNS('*', name)[0]?.textContent.trim() || '';
+                if (doc.querySelector('parsererror') || !['RelTime', 'AbsTime', 'TrackURI', 'TrackDuration'].some(find)) {
+                    throw new Error('无法解析播放状态');
+                }
+                // Seek 使用 REL_TIME。部分设备的 AbsTime 为 NOT_IMPLEMENTED 或整张播放列表的时间。
+                return {
+                    position: parseTime(find('RelTime')) ?? parseTime(find('AbsTime')),
+                    duration: parseTime(find('TrackDuration')),
+                    currentURL: find('TrackURI'),
+                };
+            }
+
+            function renderStatus(device) {
+                const r = device.refs;
+                const status = device.status;
+                const percent = status?.duration && status.position !== null
+                    ? Math.min(100, Math.round(status.position / status.duration * 100))
+                    : 0;
+                const current = status?.position != null ? formatTime(status.position) : '--:--:--';
+                const end = status?.duration ? formatTime(status.duration) : '--:--:--';
+                r.statusLabel.textContent = status?.stopped ? '已停止' : '播放进度';
+                r.statusTime.textContent = status?.stopped ? '00:00:00 / 00:00:00' : current + ' / ' + end;
+                r.statusUrl.textContent = status ? (status.currentURL || '无播放内容') : '尚未获取播放状态';
+                r.statusUrl.title = status?.currentURL || '';
+                r.progressFill.style.transform = 'scaleX(' + percent / 100 + ')';
+                r.progress.setAttribute('aria-valuenow', String(percent));
+            }
+
+            /* ---------------- device cards ---------------- */
+
+            function deviceSummary(key, info) {
+                const dev = (info && info.device) || {};
+                const services = Array.isArray(dev.serviceList) ? dev.serviceList.filter(Boolean) : [];
+                const names = [];
+                for (const service of services) {
+                    const match = /:service:([^:]+):/.exec(service.serviceType || '');
+                    const name = match ? match[1] : (service.serviceType || service.serviceId || 'Service');
+                    if (!names.includes(name)) names.push(name);
+                }
+                const supported = info.canCast ?? services.some((service) =>
+                    service.controlURL && /:service:AVTransport:\d+$/.test(service.serviceType || ''));
+                const parts = String(dev.deviceType || '').split(':').filter(Boolean);
+                if (parts.length && /^\d+$/.test(parts[parts.length - 1])) parts.pop();
+                const type = parts.length ? parts[parts.length - 1] : 'Unknown';
+                return {
+                    key,
+                    name: dev.friendlyName || '未知设备',
+                    addr: String(info.URLBase || key).replace(/^https?:\/\/([^/]+).*$/i, '$1'),
+                    type,
+                    services: names,
+                    supported,
+                };
+            }
+
+            function applyCard(device) {
+                const r = device.refs;
+                if (r.name.textContent !== device.name) {
+                    r.name.textContent = device.name;
+                    r.name.title = device.name;
+                }
+                if (r.type.textContent !== device.type) r.type.textContent = device.type;
+                if (r.addr.textContent !== device.addr) {
+                    r.addr.textContent = device.addr;
+                    r.addr.title = device.key;
+                }
+                const sig = device.services.join('|') + '#' + device.supported;
+                if (sig === device.sig) return;
+                device.sig = sig;
+                device.node.classList.toggle('unsupported', !device.supported);
+                r.badge.textContent = device.supported ? '可投屏' : '不可投屏';
+                r.badge.className = 'badge ' + (device.supported ? 'badge-ok' : 'badge-off');
+                r.services.replaceChildren();
+                if (device.services.length) {
+                    const max = 4;
+                    device.services.slice(0, max).forEach((name) => {
+                        const chip = document.createElement('span');
+                        chip.className = 'chip';
+                        chip.textContent = name;
+                        r.services.appendChild(chip);
+                    });
+                    if (device.services.length > max) {
+                        const more = document.createElement('span');
+                        more.className = 'chip chip-more';
+                        more.textContent = '+' + (device.services.length - max);
+                        more.title = device.services.slice(max).join(', ');
+                        r.services.appendChild(more);
+                    }
+                    r.services.hidden = false;
+                } else {
+                    r.services.hidden = true;
+                }
+                if (!device.supported) stopWatching(device);
+                updateButtons(device);
+                renderStatus(device);
+            }
+
+            function updateButtons(device) {
+                for (const button of device.node.querySelectorAll('.actions button')) {
+                    button.disabled = !device.supported || device.busy;
+                }
+            }
+
+            function bindCardEvents(device) {
+                const r = device.refs;
+                r.castBtn.addEventListener('click', () => openDialog(device));
+                const bind = (button, fn) => button.addEventListener('click', () => {
+                    runCardAction(device, button, fn).catch((err) => toast(err.message || '操作失败', 'error'));
+                });
+                bind(r.playBtn, async () => {
+                    await apiCall(device, 'play');
+                    toast('已发送播放指令');
+                });
+                bind(r.pauseBtn, async () => {
+                    await apiCall(device, 'pause');
+                    toast('已暂停播放');
+                });
+                bind(r.stopBtn, async () => {
+                    await apiCall(device, 'stop');
+                    device.status = { stopped: true };
+                    renderStatus(device);
+                    toast('已停止播放');
+                });
+                bind(r.backBtn, () => seekBy(device, -10));
+                bind(r.fwdBtn, () => seekBy(device, 10));
+                bind(r.refreshBtn, async () => {
+                    await refreshPosition(device);
+                    toast('已刷新播放状态');
+                });
+            }
+
+            async function runCardAction(device, button, fn) {
+                if (device.busy || !device.supported) throw new Error('设备暂时不可用');
+                const wasWatching = device.watching;
+                stopWatching(device);
+                device.busy = true;
+                updateButtons(device);
+                button.classList.add('is-loading');
+                try {
+                    await fn();
+                    if (button !== device.refs.stopBtn) watch(device, 800);
+                } catch (err) {
+                    if (wasWatching) watch(device);
+                    throw err;
+                } finally {
+                    device.busy = false;
+                    button.classList.remove('is-loading');
+                    updateButtons(device);
+                }
+            }
+
+            function createCard(summary) {
+                const node = els.cardTpl.content.firstElementChild.cloneNode(true);
+                const refs = {
+                    name: $('.device-name', node),
+                    type: $('.type-tag', node),
+                    addr: $('.device-addr', node),
+                    badge: $('.badge', node),
+                    services: $('.services', node),
+                    castBtn: $('.act-cast', node),
+                    playBtn: $('.act-play', node),
+                    pauseBtn: $('.act-pause', node),
+                    stopBtn: $('.act-stop', node),
+                    backBtn: $('.act-back', node),
+                    fwdBtn: $('.act-fwd', node),
+                    refreshBtn: $('.act-refresh', node),
+                    statusLabel: $('.status-label', node),
+                    statusTime: $('.status-time', node),
+                    statusUrl: $('.status-url', node),
+                    progress: $('.progress', node),
+                    progressFill: $('.progress-fill', node),
+                };
+                const device = {
+                    ...summary,
+                    node,
+                    refs,
+                    sig: null,
+                    status: undefined,
+                    busy: false,
+                    watching: false,
+                    timer: null,
+                    revision: 0,
+                };
+                bindCardEvents(device);
+                applyCard(device);
+                return device;
+            }
+
+            /* ---------------- position ---------------- */
+
+            async function refreshPosition(device) {
+                const revision = device.revision;
+                const xml = await apiCall(device, 'position');
+                if (revision !== device.revision) return;
+                device.status = parsePositionXml(xml);
+                renderStatus(device);
+                return device.status;
+            }
+
+            async function seekBy(device, delta) {
+                const status = await refreshPosition(device);
+                if (!status || status.position === null) throw new Error('设备未提供当前播放位置');
+                let target = Math.max(0, status.position + delta);
+                if (status.duration) target = Math.min(target, status.duration);
+                const seek = formatTime(target);
+                await apiCall(device, 'seek', { seek });
+                toast('已发送跳转指令 ' + seek);
+            }
+
+            function watch(device, delay = WATCH_MS) {
+                if (state.devices.get(device.key) !== device || !device.supported) return;
+                device.watching = true;
+                const revision = device.revision;
+                device.timer = setTimeout(async () => {
+                    let next = WATCH_MS;
+                    try {
+                        if (!document.hidden) await refreshPosition(device);
+                    } catch (_) {
+                        // 后台刷新失败时保留上次的进度，降低重试频率。
+                        next = POLL_MS;
+                    }
+                    if (revision === device.revision) watch(device, next);
+                }, delay);
+            }
+
+            function stopWatching(device) {
+                clearTimeout(device.timer);
+                device.watching = false;
+                // 使已经发出的进度请求失效，避免迟到的响应覆盖停止或切换媒体后的状态。
+                device.revision++;
+            }
+
+            /* ---------------- devices polling ---------------- */
+
+            function setConnection(ok, count) {
+                els.connPill.classList.remove('is-ok', 'is-error', 'is-scan');
+                if (!ok) {
+                    els.connPill.classList.add('is-error');
+                    els.connText.textContent = '服务连接失败';
+                    return;
+                }
+                els.connPill.classList.add(count ? 'is-ok' : 'is-scan');
+                els.connText.textContent = count ? `已发现 ${count} 台设备` : '未发现设备';
+            }
+
+            function reconcile(data) {
+                if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('无效的设备列表');
+                const map = data;
+                for (const key of Object.keys(map)) {
+                    const info = map[key];
+                    if (!info || typeof info !== 'object') continue;
+                    const summary = deviceSummary(key, info);
+                    let device = state.devices.get(key);
+                    if (!device) {
+                        device = createCard(summary);
+                        state.devices.set(key, device);
+                        els.list.appendChild(device.node);
+                    } else {
+                        Object.assign(device, summary);
+                        applyCard(device);
+                    }
+                }
+                for (const [key, device] of Array.from(state.devices)) {
+                    if (!Object.prototype.hasOwnProperty.call(map, key)) {
+                        device.node.remove();
+                        state.devices.delete(key);
+                        stopWatching(device);
+                    }
+                }
+                const count = state.devices.size;
+                els.list.hidden = count === 0;
+                els.empty.hidden = count > 0;
+                if (count === 0) {
+                    els.scanTip.textContent = state.firstPoll
+                        ? '正在搜索局域网内的 DLNA 设备…'
+                        : '暂未发现局域网内的 DLNA 设备，正在持续搜索…';
+                }
+                setConnection(true, count);
+            }
+
+            async function loadDevices() {
+                if (state.loading) return;
+                state.loading = true;
+                els.refreshIcon.classList.add('spinning');
+                try {
+                    const data = await requestJson('/info');
+                    reconcile(data);
+                } catch (err) {
+                    setConnection(false, state.devices.size);
+                    els.scanTip.textContent = '无法连接服务，请确认服务已启动后重试';
+                } finally {
+                    state.loading = false;
+                    els.refreshIcon.classList.remove('spinning');
+                    state.firstPoll = false;
+                }
+            }
+
+            /* ---------------- dialog ---------------- */
+
+            function getHistory() {
+                try {
+                    const arr = JSON.parse(localStorage.getItem(STORAGE_HISTORY) || '[]');
+                    return Array.isArray(arr)
+                        ? arr.filter((item) => typeof item === 'string').slice(0, 8)
+                        : [];
+                } catch (_) {
+                    return [];
+                }
+            }
+
+            function pushHistory(url) {
+                const list = [url, ...getHistory().filter((item) => item !== url)].slice(0, 8);
+                try {
+                    localStorage.setItem(STORAGE_HISTORY, JSON.stringify(list));
+                } catch (_) { }
+            }
+
+            function renderHistory() {
+                const list = getHistory();
+                els.historyList.replaceChildren();
+                if (!list.length) {
+                    els.history.hidden = true;
+                    return;
+                }
+                els.history.hidden = false;
+                for (const url of list) {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'history-item';
+                    btn.textContent = url;
+                    btn.title = url;
+                    btn.addEventListener('click', () => {
+                        els.urlInput.value = url;
+                        setUrlError('');
+                        els.urlInput.focus();
+                    });
+                    els.historyList.appendChild(btn);
+                }
+            }
+
+            function validateUrl(raw) {
+                const url = raw.trim();
+                if (!url) return '请输入播放地址';
+                try {
+                    if (!/^https?:\/\/[^\s/\\]+/i.test(url) || /[\s\\]/.test(url) || new URL(url).port === '0') {
+                        return '请输入以 http:// 或 https:// 开头的有效地址';
+                    }
+                } catch (_) {
+                    return '播放地址格式不正确';
+                }
+                return '';
+            }
+
+            function setUrlError(msg) {
+                els.urlError.textContent = msg;
+                els.urlInput.setAttribute('aria-invalid', String(Boolean(msg)));
+                els.urlInput.classList.toggle('has-error', Boolean(msg));
+            }
+
+            function openDialog(device) {
+                state.pending = { device, submitting: false };
+                setSubmitting(false);
+                els.targetName.textContent = device.name;
+                els.targetName.title = device.name;
+                els.urlInput.value = '';
+                setUrlError('');
+                renderHistory();
+                if (typeof els.dialog.showModal === 'function') {
+                    els.dialog.showModal();
+                } else {
+                    els.dialog.setAttribute('open', '');
+                }
+                setTimeout(() => els.urlInput.focus(), 30);
+            }
+
+            function closeDialog() {
+                state.pending = null;
+                if (typeof els.dialog.close === 'function') {
+                    els.dialog.close();
+                } else {
+                    els.dialog.removeAttribute('open');
+                }
+            }
+
+            function setSubmitting(busy) {
+                els.urlInput.readOnly = busy;
+                els.submitBtn.disabled = busy;
+                $('span', els.submitBtn).textContent = busy ? '正在投屏…' : '开始投屏';
+                for (const button of els.historyList.children) button.disabled = busy;
+            }
+
+            async function submitCast() {
+                const pending = state.pending;
+                if (!pending || pending.submitting) return;
+                const url = els.urlInput.value.trim();
+                const err = validateUrl(url);
+                if (err) {
+                    setUrlError(err);
+                    els.urlInput.focus();
+                    return;
+                }
+                const { device } = pending;
+                if (device !== state.devices.get(device.key) || !device.supported) {
+                    closeDialog();
+                    toast('设备已离线或不支持投屏', 'error');
+                    return;
+                }
+                setUrlError('');
+                pending.submitting = true;
+                setSubmitting(true);
+                try {
+                    await runCardAction(device, device.refs.castBtn, () => apiCall(device, 'play', { playUrl: url }));
+                    pushHistory(url);
+                    if (state.pending === pending) closeDialog();
+                    toast('已投屏到 ' + device.name);
+                } catch (err) {
+                    if (state.pending === pending) setUrlError(err.message || '投屏失败');
+                    else toast(err.message || '投屏失败', 'error');
+                } finally {
+                    pending.submitting = false;
+                    if (state.pending === pending) setSubmitting(false);
+                }
+            }
+
+            /* ---------------- init ---------------- */
+
+            els.refreshBtn.addEventListener('click', loadDevices);
+            els.form.addEventListener('submit', (event) => {
+                event.preventDefault();
+                submitCast();
+            });
+            els.dialogClose.addEventListener('click', closeDialog);
+            els.dialogCancel.addEventListener('click', closeDialog);
+            els.dialog.addEventListener('click', (event) => {
+                if (event.target === els.dialog) closeDialog();
+            });
+            els.dialog.addEventListener('close', () => {
+                if (!els.dialog.open) state.pending = null;
+            });
+            els.urlInput.addEventListener('input', () => {
+                if (els.urlError.textContent) setUrlError('');
+            });
+
+            setInterval(() => {
+                if (!document.hidden) loadDevices();
+            }, POLL_MS);
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) loadDevices();
+            });
+
+            loadDevices();
+        })();
     </script>
 </body>
 
